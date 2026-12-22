@@ -1,0 +1,292 @@
+// Static files plus the game rooms, in one process. Rooms live in memory: a restart ends every game.
+//
+// WebSocket messages from a phone (JSON):
+//   { t: 'create', name } / { t: 'join', code, name }   -> { t: 'joined', code, id, token }
+//   { t: 'resume', code, token }                        back in the same seat after a lost connection
+//   lobby: { t: 'remove', id } (host: anyone, others: themself), and for the host only
+//          { t: 'addBot' }, { t: 'seats', order: [ids] }, { t: 'start' }
+//   game:  { t: 'act', action }                         see engine.js
+// To a phone: { t: 'state', code, host, you, players, game } after every change, always complete (game is
+// null in the lobby), or { t: 'error', message, gone? }; gone = that seat no longer exists, forget the token.
+// The token is the only key to a seat and goes to its owner alone; ids are public.
+import { createServer } from 'node:http';
+import { readFile, readdir } from 'node:fs/promises';
+import { randomBytes, randomInt } from 'node:crypto';
+import { extname, join } from 'node:path';
+import { WebSocketServer } from 'ws';
+import { createGame, act, RuleError, MIN_PLAYERS, MAX_PLAYERS } from './engine.js';
+import { viewFor } from './view.js';
+import { botAction } from './bots.js';
+
+const PUBLIC = join(import.meta.dirname, 'public');
+const TYPES = {
+  '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml', '.png': 'image/png', '.woff2': 'font/woff2',
+};
+const HEADERS = {
+  'Cache-Control': 'no-cache',
+  'Content-Security-Policy': "default-src 'self'; connect-src 'self' ws: wss:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+  'Referrer-Policy': 'no-referrer',
+  'X-Content-Type-Options': 'nosniff',
+};
+const CODE_LETTERS = 'ABCDEFGHJKLMNPQRSTUVWXYZ'; // no I or O
+const MAX_ROOMS = 500;
+const MAX_NAME = 16;
+const IDLE_MS = 30 * 60_000;     // an empty room is kept this long
+const HEARTBEAT_MS = 30_000;
+const MESSAGES_PER_BEAT = 300;   // per phone; far above what a person can tap
+const REPLACED = 4000;           // close code: this seat was opened somewhere else, do not reconnect
+
+/** A message to show the player; anything else thrown is a bug. */
+class UserError extends Error {
+  constructor(message, extra) {
+    super(message);
+    this.extra = extra;
+  }
+}
+
+export function startServer({ port = 3000, host, botDelay = 1200 } = {}) {
+  const rooms = new Map();
+
+  // ---- Static files: only the names found in public/, so no path can leave it ----
+  const http = createServer(async (req, res) => {
+    try {
+      const name = req.url.split('?')[0].slice(1) || 'index.html';
+      const found = (req.method === 'GET' || req.method === 'HEAD') && (await readdir(PUBLIC)).includes(name);
+      if (!found) {
+        res.writeHead(404, HEADERS).end('Not found');
+        return;
+      }
+      const body = await readFile(join(PUBLIC, name));
+      res.writeHead(200, { ...HEADERS, 'Content-Type': TYPES[extname(name)] ?? 'application/octet-stream' });
+      res.end(req.method === 'HEAD' ? undefined : body);
+    } catch (error) {
+      console.error(error);
+      if (!res.headersSent) res.writeHead(500, HEADERS);
+      res.end();
+    }
+  });
+
+  // ---- Rooms ----
+  function send(socket, message) {
+    if (socket?.readyState === 1) socket.send(JSON.stringify(message));
+  }
+
+  function broadcast(room) {
+    room.lastUsed = Date.now();
+    const players = room.players.map((p) => ({ id: p.id, name: p.name, bot: p.bot, online: p.bot || !!p.socket }));
+    for (const p of room.players) {
+      if (!p.socket) continue;
+      send(p.socket, { t: 'state', code: room.code, host: room.host, you: p.id, players, game: room.game && viewFor(room.game, p.id) });
+    }
+    scheduleBot(room);
+  }
+
+  /** One bot moves at a time, so people can follow what happens. */
+  function scheduleBot(room) {
+    if (room.botTimer || !room.game) return;
+    const waiting = () => {
+      const bot = room.players.find((p) => p.bot && viewFor(room.game, p.id).actions.length);
+      return bot && { bot, view: viewFor(room.game, bot.id) };
+    };
+    if (!waiting()) return;
+    room.botTimer = setTimeout(() => {
+      room.botTimer = null;
+      const next = waiting(); // look again: people may have acted meanwhile
+      if (next) act(room.game, next.bot.id, botAction(next.view));
+      broadcast(room);
+    }, botDelay);
+  }
+
+  function dropRoom(room) {
+    clearTimeout(room.botTimer);
+    rooms.delete(room.code);
+  }
+
+  function newCode() {
+    let code;
+    do code = Array.from({ length: 4 }, () => CODE_LETTERS[randomInt(CODE_LETTERS.length)]).join('');
+    while (rooms.has(code));
+    return code;
+  }
+
+  function addPlayer(room, rawName, bot) {
+    if (room.game) throw new UserError('That game has already started');
+    if (room.players.length >= MAX_PLAYERS) throw new UserError(`The room is full (${MAX_PLAYERS} players)`);
+    // Control and invisible characters go, so two names cannot look the same.
+    const name = typeof rawName === 'string' ? rawName.normalize('NFKC').replace(/\p{C}/gu, '').replace(/\s+/g, ' ').trim() : '';
+    if (!name || name.length > MAX_NAME) throw new UserError(`Enter a name of 1 to ${MAX_NAME} characters`);
+    if (room.players.some((p) => p.name.toLowerCase() === name.toLowerCase())) throw new UserError('That name is taken in this room');
+    const player = { id: `p${room.nextId++}`, name, bot, token: bot ? null : randomBytes(16).toString('hex'), socket: null };
+    room.players.push(player);
+    return player;
+  }
+
+  function findRoom(code) {
+    const room = typeof code === 'string' && rooms.get(code.trim().toUpperCase());
+    if (!room) throw new UserError('No room has that code', { gone: true });
+    return room;
+  }
+
+  function seat(socket, room, player) {
+    player.socket?.close(REPLACED, 'Opened somewhere else');
+    player.socket = socket;
+    socket.seat = { room, player };
+  }
+
+  function welcome(socket, room, player) {
+    seat(socket, room, player);
+    send(socket, { t: 'joined', code: room.code, id: player.id, token: player.token });
+    broadcast(room);
+  }
+
+  // ---- Messages ----
+  const ENTRY = {
+    create(socket, { name }) {
+      if (rooms.size >= MAX_ROOMS) throw new UserError('Too many games are running. Try again later');
+      const room = { code: newCode(), host: null, players: [], nextId: 1, game: null, botTimer: null, lastUsed: Date.now() };
+      const player = addPlayer(room, name, false); // throws before the room is kept
+      room.host = player.id;
+      rooms.set(room.code, room);
+      welcome(socket, room, player);
+    },
+    join(socket, { code, name }) {
+      const room = findRoom(code);
+      welcome(socket, room, addPlayer(room, name, false));
+    },
+    resume(socket, { code, token }) {
+      const room = findRoom(code);
+      const player = typeof token === 'string' && room.players.find((p) => p.token === token);
+      if (!player) throw new UserError('You are no longer in that room', { gone: true });
+      seat(socket, room, player);
+      broadcast(room);
+    },
+  };
+
+  const LOBBY = {
+    remove(room, me, { id }) {
+      if (id !== me.id && me.id !== room.host) throw new UserError('Only the host can remove players');
+      const player = room.players.find((p) => p.id === id);
+      if (!player) return;
+      room.players = room.players.filter((p) => p !== player);
+      if (player.socket) {
+        player.socket.seat = null;
+        send(player.socket, { t: 'error', message: id === me.id ? 'You left the room' : 'The host removed you from the room', gone: true });
+      }
+      const people = room.players.filter((p) => !p.bot);
+      if (!people.length) dropRoom(room);
+      else if (id === room.host) room.host = (people.find((p) => p.socket) ?? people[0]).id;
+    },
+    addBot(room, me) {
+      hostOnly(room, me);
+      let n = 1;
+      while (room.players.some((p) => p.name.toLowerCase() === `bot ${n}`)) n++;
+      addPlayer(room, `Bot ${n}`, true);
+    },
+    seats(room, me, { order }) {
+      hostOnly(room, me);
+      const players = Array.isArray(order) ? order.map((id) => room.players.find((p) => p.id === id)) : [];
+      // A list from before someone joined or left is out of date: ignore it and send the current one.
+      if (players.length === room.players.length && new Set(players).size === players.length && !players.includes(undefined)) room.players = players;
+    },
+    start(room, me) {
+      hostOnly(room, me);
+      if (room.players.length < MIN_PLAYERS) throw new UserError(`You need at least ${MIN_PLAYERS} players`);
+      room.game = createGame(room.players);
+    },
+  };
+
+  function hostOnly(room, me) {
+    if (me.id !== room.host) throw new UserError('Only the host can do that');
+  }
+
+  function handle(socket, message) {
+    const type = message?.t;
+    if (!socket.seat) {
+      if (!Object.hasOwn(ENTRY, type ?? '')) throw new UserError('Join a room first');
+      ENTRY[type](socket, message);
+      return;
+    }
+    const { room, player } = socket.seat;
+    if (type === 'act') {
+      if (!room.game) throw new UserError('The game has not started');
+      act(room.game, player.id, message.action);
+    } else if (Object.hasOwn(LOBBY, type ?? '')) {
+      if (room.game) throw new UserError('The game has already started');
+      LOBBY[type](room, player, message);
+    } else {
+      throw new UserError('Unknown message');
+    }
+    broadcast(room);
+  }
+
+  // ---- Sockets ----
+  const wss = new WebSocketServer({ server: http, maxPayload: 4096 });
+  wss.on('error', () => {}); // the HTTP server reports the same error
+  wss.on('connection', (socket) => {
+    socket.seat = null;
+    socket.answered = true;
+    socket.budget = MESSAGES_PER_BEAT;
+    socket.on('pong', () => { socket.answered = true; });
+    socket.on('error', () => {}); // a close event always follows
+    socket.on('message', (data) => {
+      if (socket.budget-- <= 0) {
+        socket.close(1008, 'Too many messages');
+        return;
+      }
+      try {
+        let message;
+        try {
+          message = JSON.parse(data);
+        } catch {
+          throw new UserError('Unreadable message');
+        }
+        handle(socket, message);
+      } catch (error) {
+        const known = error instanceof UserError || error instanceof RuleError;
+        if (!known) console.error(error);
+        send(socket, { t: 'error', message: known ? error.message : 'Something went wrong', ...error.extra });
+      }
+    });
+    socket.on('close', () => {
+      if (socket.seat?.player.socket !== socket) return; // removed, or replaced by a newer connection
+      socket.seat.player.socket = null;
+      broadcast(socket.seat.room);
+    });
+  });
+
+  const heartbeat = setInterval(() => {
+    for (const socket of wss.clients) {
+      if (!socket.answered) {
+        socket.terminate(); // a locked phone often vanishes without closing
+        continue;
+      }
+      socket.answered = false;
+      socket.budget = MESSAGES_PER_BEAT;
+      socket.ping();
+    }
+    for (const room of rooms.values()) {
+      if (!room.players.some((p) => p.socket) && Date.now() - room.lastUsed > IDLE_MS) dropRoom(room);
+    }
+  }, HEARTBEAT_MS);
+
+  return new Promise((resolve, reject) => {
+    http.once('error', reject);
+    http.listen(port, host, () => resolve({
+      port: http.address().port,
+      rooms,
+      close() {
+        clearInterval(heartbeat);
+        for (const room of rooms.values()) dropRoom(room);
+        for (const socket of wss.clients) socket.terminate();
+        wss.close();
+        return new Promise((done) => { http.close(done); });
+      },
+    }));
+  });
+}
+
+if (import.meta.main) {
+  const { port } = await startServer({ port: Number(process.env.PORT) || 3000, host: process.env.HOST });
+  console.log(`Dead Orbit is on http://localhost:${port}`);
+}
