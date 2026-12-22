@@ -159,6 +159,10 @@ const nameOf = (id) => (room.game ?? room).players.find((p) => p.id === id)?.nam
 const me = () => room.game.players.find((p) => p.id === room.you);
 
 const button = (id, label, onclick, { primary = false, off = false } = {}) => h(`button.btn${primary ? '.btn--primary' : ''}#${id}`, { onclick, disabled: off || pending }, label);
+const rules = document.getElementById('rules');
+const rulesButton = () => h('button.link#how', { onclick: () => { rules.showModal(); rules.scrollTop = 0; } }, 'How to play');
+document.getElementById('rules-close').onclick = () => rules.close();
+rules.addEventListener('close', () => document.getElementById('how')?.focus({ preventScroll: true }));
 const errorLine = () => h('p.error#error', { role: 'alert' }, message);
 
 /**
@@ -169,20 +173,35 @@ let pressing = false;
 let waitingToDraw = false;
 let shutSecret = null;
 let releaseTimer = null;
+let heldFocus = ''; // a disabled button can't keep the focus, so it waits here for the server's answer
 
 function draw() {
   if (pressing) {
     waitingToDraw = true;
     return;
   }
-  const focused = document.activeElement?.id;
+  const focused = document.activeElement?.id || heldFocus;
+  heldFocus = '';
   const typed = root.querySelector('form') && Object.fromEntries([...root.querySelectorAll('input')].map((i) => [i.id, i.value]));
   root.replaceChildren(...screen());
   for (const [id, value] of Object.entries(typed ?? {})) {
     const input = document.getElementById(id);
     if (input) input.value = value;
   }
-  if (focused) document.getElementById(focused)?.focus({ preventScroll: true });
+  if (focused && !rules.open) {
+    // When the control is gone the next step gets the focus, so nobody starts again from the top.
+    const same = document.getElementById(focused);
+    if (same?.disabled && pending) heldFocus = focused;
+    else {
+      const next = same && !same.disabled ? same : root.querySelector('.dock h1') ?? root.querySelector('h1, h2');
+      if (next !== same) {
+        next.id ||= 'step';
+        next.tabIndex = -1;
+      }
+      next.focus({ preventScroll: true });
+    }
+  }
+  announce();
   keepAwake();
 }
 
@@ -190,6 +209,14 @@ function shutNow() {
   shutSecret?.();
   shutSecret = null;
 }
+/** Tells screen readers what changed. The region stays in the page; the rest is redrawn, which they would miss. */
+function announce() {
+  const text = room?.game && seat?.ready === room.round
+    ? [...root.querySelectorAll('.news p, .dock h1, .result h1, .result p')].map((node) => node.textContent).join(' ') : '';
+  const live = document.getElementById('live');
+  if (live.textContent !== text) live.textContent = text;
+}
+
 function release() {
   clearTimeout(releaseTimer);
   shutNow();
@@ -216,10 +243,17 @@ document.addEventListener('keyup', lifted);
 window.addEventListener('blur', release);
 document.addEventListener('visibilitychange', release);
 
-/** Makes `control` show something only while it is held, by finger, mouse, Space or Enter. */
-function holdable(control, open, shut) {
+/**
+ * Makes `control` show something only while it is held, by finger, mouse, Space or Enter. Screen readers and
+ * switches can only click, so for them a click opens it for a few seconds and moves the focus to the secret.
+ */
+const CLICK_OPEN_MS = 8000;
+function holdable(control, open, shut, secret) {
+  let held = 0;
   const start = () => {
+    held = Date.now();
     if (shutSecret) return;
+    clearTimeout(releaseTimer);
     pressing = true;
     shutSecret = shut;
     open();
@@ -229,6 +263,17 @@ function holdable(control, open, shut) {
     if (event.key !== ' ' && event.key !== 'Enter') return;
     event.preventDefault();
     start();
+  });
+  control.addEventListener('keyup', () => { held = Date.now(); });
+  control.addEventListener('click', (event) => {
+    if (event.detail !== 0 || Date.now() - held < 1000) return; // the end of an ordinary press
+    start();
+    secret.tabIndex = -1;
+    secret.focus();
+    releaseTimer = setTimeout(() => {
+      release();
+      document.getElementById(control.id)?.focus({ preventScroll: true });
+    }, CLICK_OPEN_MS);
   });
   control.addEventListener('contextmenu', (event) => event.preventDefault());
   return control;
@@ -282,7 +327,8 @@ function entryScreen() {
       h('div.field', {}, h('label', { for: 'code' }, 'Room code'), codeField),
       errorLine(),
       submit('join', 'Join the room', true),
-      submit('create', 'Start a new room', false)),
+      submit('create', 'Start a new room', false),
+      rulesButton()),
   ];
 }
 
@@ -309,8 +355,8 @@ function lobbyScreen() {
         h('div', {}, h('h1.invite__code.measure', {}, code), h('p.quiet', {}, 'Scan to join, or type this code.'))),
       local && h('p.note', {}, 'This address only works on this computer. Open the page by its network address to let phones join.'),
       h('section', {},
-        h('h2', {}, `${players.length} aboard`),
-        h('p.quiet', {}, hosting ? 'Put everyone in the order they sit around the table.' : 'In the order you sit around the table.'),
+        h('div.crew-head', {}, h('h2', {}, `${players.length} aboard`),
+          h('p.quiet', {}, hosting ? 'Put everyone in the order they sit around the table.' : 'In the order you sit around the table.')),
         h('ol.crew', {}, players.map((p, i) => h('li', {},
           h('span.crew__name', {}, p.name, p.id === you && ' (you)', p.id === host && h('span.crew__office', {}, ' Host')),
           hosting
@@ -318,13 +364,14 @@ function lobbyScreen() {
               tool('up', p, `Move ${p.name} up`, () => move(i, i - 1), i === 0),
               tool('down', p, `Move ${p.name} down`, () => move(i, i + 1), i === players.length - 1),
               tool('remove', p, `Remove ${p.name}`, () => ask({ t: 'remove', id: p.id }), p.id === you))
-            : h('span.crew__state', {}, p.online ? '' : 'Offline')))))),
+            : h('span.crew__state', {}, p.online ? '' : 'Offline'))))),
+      h('div.foot', {}, rulesButton())),
     h('div.dock', {},
       errorLine(),
       h('p', {}, short > 0 ? `${plural(short, 'more player')} needed to start.` : hosting ? 'Everyone here? Start when the seats are right.' : `Waiting for ${nameOf(host)} to start.`),
       hosting && h('div.dock__pair', {},
         button('bot', 'Add a bot', () => ask({ t: 'addBot' }), { off: players.length >= MAX_PLAYERS }),
-        button('start', 'Start the game', () => ask({ t: 'start' }), { primary: true, off: short > 0 }))),
+        button('start', 'Start game', () => ask({ t: 'start' }), { primary: true, off: short > 0 }))),
   ];
 }
 
@@ -341,6 +388,7 @@ function covered(title, face, done) {
     h('button.cover#cover', {}, h('strong', {}, title), h('span', {}, 'Shield your screen, then press and hold.')),
     () => { plate.classList.add('secret--open'); looked = true; done.disabled = false; },
     () => plate.classList.remove('secret--open'),
+    face,
   ));
   return plate;
 }
@@ -356,7 +404,7 @@ function roleHold() {
   const sheet = h('div.secret.secret--sheet', { hidden: '' }, roleFace());
   sheet.classList.add('secret--open');
   return [
-    holdable(h('button.btn.btn--small.hold#role', {}, 'Hold for your role'), () => { sheet.hidden = false; }, () => { sheet.hidden = true; }),
+    holdable(h('button.btn.btn--small.hold#role', {}, 'Hold for your role'), () => { sheet.hidden = false; }, () => { sheet.hidden = true; }, sheet),
     sheet,
   ];
 }
@@ -412,7 +460,7 @@ function cardRow(cards, choosing) {
     h('span.card__face', {}, mark(card), card === 'repair' ? 'Repair' : 'Sabotage'))));
 }
 
-const lookAt = (row, seen) => holdable(h('button.btn.hold#look', {}, 'Hold to look'), () => { row.classList.add('hand--open'); seen?.(); }, () => row.classList.remove('hand--open'));
+const lookAt = (row, seen) => holdable(h('button.btn.hold#look', {}, 'Hold to look'), () => { row.classList.add('hand--open'); seen?.(); }, () => row.classList.remove('hand--open'), row);
 
 /** Every phase where the Captain picks a person works the same way: tap a name, then confirm. */
 const CHOICES = {
@@ -435,7 +483,7 @@ function gameScreen() {
     dock = [h('h1', {}, 'You are outside the ship'), h('p', {}, 'Watch in silence. You can’t vote or talk about the game.')];
   } else if (mine && CHOICES[game.phase]) {
     const { heading, note, verb } = CHOICES[game.phase];
-    body.push(crewList(game.actions.map((a) => a.value)));
+    body.unshift(crewList(game.actions.map((a) => a.value))); // names first, so choosing needs no scrolling
     dock = [h('h1', {}, heading), note && h('p', {}, note), danger,
       button('choose', picked ? verb(nameOf(picked)) : 'Tap a name above', () => act(game.phase, picked), { primary: true, off: !picked })];
   } else if (game.phase === 'vote' && mine) {
@@ -444,7 +492,7 @@ function gameScreen() {
   } else if (game.hand) {
     const discarding = game.phase === 'discard';
     const hand = cardRow(game.hand, true);
-    body.push(hand);
+    body.unshift(hand); // cards first, or a small phone would open them out of view
     const canVeto = game.actions.some((a) => a.type === 'veto');
     const verb = discarding ? 'Discard' : 'Enact';
     dock = [h('h1', {}, discarding ? `Discard one, pass two to ${nameOf(game.engineer)}` : 'Enact one, discard the other'),
@@ -456,7 +504,7 @@ function gameScreen() {
   } else if (game.peek) {
     const row = cardRow(game.peek, false);
     const done = button('done', 'Done', () => act('done', true), { primary: true, off: !looked });
-    body.push(row);
+    body.unshift(row);
     dock = [h('h1', {}, 'The next three directives'), h('p', {}, 'Card 1 is drawn first. Only you see them.'),
       h('div.dock__pair', {}, lookAt(row, () => { looked = true; done.disabled = false; }), done)];
   } else if (mine && game.phase === 'investigateResult') {
@@ -469,10 +517,11 @@ function gameScreen() {
   }
   if (body.length === 1) body.push(crewList());
   const lines = news(game.log, nameOf);
-  if (lines.length) body.unshift(h('div.news', { role: 'status' }, lines.map((line) => h('p', {}, line))));
-  if (room.host === room.you) { // a way out when someone has left for good
-    if (!ending) body.push(h('div', {}, button('end', 'End the game', () => { ending = true; draw(); })));
-    else {
+  if (lines.length) body.unshift(h('div.news', {}, lines.map((line) => h('p', {}, line))));
+  const hosting = room.host === room.you;
+  body.push(h('div.foot', {}, rulesButton(), hosting && !ending && button('end', 'End the game', () => { ending = true; draw(); })));
+  if (hosting) { // a way out when someone has left for good
+    if (ending) {
       dock = [h('h1', {}, 'End this game for everyone?'), h('p', {}, 'You all go back to the lobby, and no roles are shown.'),
         h('div.dock__pair', {}, button('keep', 'Keep playing', () => { ending = false; draw(); }), button('confirm-end', 'End it', () => ask({ t: 'end' })))];
     }
@@ -495,7 +544,7 @@ function endScreen() {
       errorLine(),
       room.host !== room.you && h('p', {}, `${nameOf(room.host)} can start another game.`),
       h('div.dock__pair', {},
-        button('quit', 'Leave the room', () => ask({ t: 'remove', id: room.you })),
+        button('quit', 'Leave room', () => ask({ t: 'remove', id: room.you })),
         room.host === room.you && button('again', 'Play again', () => ask({ t: 'end' }), { primary: true }))),
   ];
 }
