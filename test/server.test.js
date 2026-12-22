@@ -153,6 +153,41 @@ test('bots vote together, before the people have', async () => {
   assert.deepEqual(votes.game.waitingFor, [host.id]);
 });
 
+test('the host can end a game that is stuck, and a new one can start', async () => {
+  const host = await roomWithBots(5);
+  const guest = await join(host.code, 'Guest');
+  host.send({ t: 'start' });
+  await guest.state((m) => m.game);
+  guest.send({ t: 'end' });
+  assert.match((await guest.error()).message, /Only the host/);
+  guest.send({ t: 'remove', id: guest.id });
+  assert.match((await guest.error()).message, /already started/);
+  host.send({ t: 'end' });
+  assert.equal((await guest.state((m) => !m.game)).players.length, 6);
+  await new Promise((resolve) => { setTimeout(resolve, 50); }); // a bot that was about to move must not crash the server
+  host.send({ t: 'remove', id: guest.id });
+  await host.state((m) => m.players.length === 5);
+  host.send({ t: 'start' });
+  const second = await host.state((m) => m.game);
+  assert.equal(second.game.players.length, 5);
+  assert.equal(second.round, 2); // phones that slept through the lobby see that this is another game
+});
+
+test('after a game people can leave, and the rest can play again', async () => {
+  const host = await roomWithBots(5);
+  const guest = await join(host.code, 'Guest');
+  host.send({ t: 'start' });
+  await host.state((m) => m.game);
+  const { game } = server.rooms.get(host.code);
+  Object.assign(game, { phase: 'over', winner: 'loyalist', winReason: 'repairs' });
+  guest.send({ t: 'remove', id: guest.id });
+  assert.equal((await guest.error()).gone, true);
+  const after = await host.state((m) => m.players.length === 5);
+  assert.equal(after.game.players.length, 6); // the result still lists everyone who played
+  host.send({ t: 'end' });
+  assert.equal((await host.state((m) => !m.game)).players.length, 5);
+});
+
 test('a token never reaches anyone but its owner, and an id does not open a seat', async () => {
   const host = await create();
   const guest = await join(host.code, 'Guest');

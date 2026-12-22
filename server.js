@@ -6,8 +6,9 @@
 //   lobby: { t: 'remove', id } (host: anyone, others: themself), and for the host only
 //          { t: 'addBot' }, { t: 'seats', order: [ids] }, { t: 'start' }
 //   game:  { t: 'act', action }                         see engine.js
-// To a phone: { t: 'state', code, host, you, players, game } after every change, always complete (game is
-// null in the lobby), or { t: 'error', message, gone? }; gone = that seat no longer exists, forget the token.
+//          { t: 'end' } (host) back to the lobby, during a game or after it; 'remove' also works after it
+// To a phone: { t: 'state', code, round, host, you, players, game } after every change, always complete
+// (game is null in the lobby; round counts the games in this room), or { t: 'error', message, gone? }; gone = that seat no longer exists, forget the token.
 // The token is the only key to a seat and goes to its owner alone; ids are public.
 import { createServer } from 'node:http';
 import { readFile, readdir } from 'node:fs/promises';
@@ -35,8 +36,6 @@ const MAX_NAME = 16;
 const IDLE_MS = 30 * 60_000;     // an empty room is kept this long
 const HEARTBEAT_MS = 30_000;
 const MESSAGES_PER_BEAT = 300;   // per phone; far above what a person can tap
-// Until sprint 4 gives people screens for these, the server picks at random for them too.
-const AUTO_PHASES = ['peek', 'investigate', 'investigateResult', 'special', 'airlock', 'vetoReply'];
 const REPLACED = 4000;           // close code: this seat was opened somewhere else, do not reconnect
 
 /** A message to show the player; anything else thrown is a bug. */
@@ -79,7 +78,7 @@ export function startServer({ port = 3000, host, botDelay = 1200 } = {}) {
     const players = room.players.map((p) => ({ id: p.id, name: p.name, bot: p.bot, online: p.bot || !!p.socket }));
     for (const p of room.players) {
       if (!p.socket) continue;
-      send(p.socket, { t: 'state', code: room.code, host: hostOf(room), you: p.id, players, game: room.game && viewFor(room.game, p.id) });
+      send(p.socket, { t: 'state', code: room.code, round: room.round, host: hostOf(room), you: p.id, players, game: room.game && viewFor(room.game, p.id) });
     }
     scheduleBot(room);
   }
@@ -94,12 +93,13 @@ export function startServer({ port = 3000, host, botDelay = 1200 } = {}) {
   function scheduleBot(room) {
     if (room.botTimer || !room.game) return;
     const waiting = () => room.players
-      .filter((p) => p.bot || AUTO_PHASES.includes(room.game.phase))
+      .filter((p) => p.bot)
       .map((p) => ({ id: p.id, view: viewFor(room.game, p.id) }))
       .filter(({ view }) => view.actions.length);
     if (!waiting().length) return;
     room.botTimer = setTimeout(() => {
       room.botTimer = null;
+      if (!room.game) return; // the host ended it
       // Look again: people may have acted meanwhile. More than one can only be waiting in a vote.
       for (const { id, view } of waiting()) act(room.game, id, botAction(view));
       broadcast(room);
@@ -152,7 +152,7 @@ export function startServer({ port = 3000, host, botDelay = 1200 } = {}) {
   const ENTRY = {
     create(socket, { name }) {
       if (rooms.size >= MAX_ROOMS) throw new UserError('Too many games are running. Try again later');
-      const room = { code: newCode(), host: null, players: [], nextId: 1, game: null, botTimer: null, lastUsed: Date.now() };
+      const room = { code: newCode(), host: null, players: [], nextId: 1, round: 0, game: null, botTimer: null, lastUsed: Date.now() };
       const player = addPlayer(room, name, false); // throws before the room is kept
       room.host = player.id;
       rooms.set(room.code, room);
@@ -201,6 +201,7 @@ export function startServer({ port = 3000, host, botDelay = 1200 } = {}) {
       hostOnly(room, me);
       if (room.players.length < MIN_PLAYERS) throw new UserError(`You need at least ${MIN_PLAYERS} players`);
       room.game = createGame(room.players);
+      room.round += 1;
     },
   };
 
@@ -219,8 +220,11 @@ export function startServer({ port = 3000, host, botDelay = 1200 } = {}) {
     if (type === 'act') {
       if (!room.game) throw new UserError('The game has not started');
       act(room.game, player.id, message.action);
+    } else if (type === 'end') {
+      hostOnly(room, player);
+      room.game = null;
     } else if (Object.hasOwn(LOBBY, type ?? '')) {
-      if (room.game) throw new UserError('The game has already started');
+      if (room.game && !(type === 'remove' && room.game.phase === 'over')) throw new UserError('The game has already started');
       LOBBY[type](room, player, message);
     } else {
       throw new UserError('Unknown message');
