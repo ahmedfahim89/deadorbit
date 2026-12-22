@@ -2,8 +2,26 @@
 
 export const plural = (n, noun) => `${n} ${noun}${n === 1 ? '' : 's'}`;
 
-/** What a player reads under the cover. Every role gets a goal and two lines or more, so none stands out by length. */
+const TEAMS = { loyalist: 'Loyalist', saboteur: 'Saboteur' };
+
+/**
+ * What a player reads under the cover. Every role gets a goal and two lines, so none stands out by length.
+ * Players I inspected follow; everyone saw that happen, so those extra lines give nothing away.
+ */
 export function roleText(game, me) {
+  const text = ownRole(game, me);
+  const inspected = game.players.filter((p) => p.team).map((p) => `You inspected ${p.name}: ${TEAMS[p.team]}`);
+  return { ...text, facts: [...text.facts, ...inspected] };
+}
+
+/** The result of an inspection. Both answers have the same shape, for the same reason. */
+export function inspectionText(game, you) {
+  const { target } = game.log.findLast((entry) => entry.type === 'investigate' && entry.captain === you);
+  const { name, team } = game.players.find((p) => p.id === target);
+  return { name, heading: `${name} is a ${TEAMS[team]}`, note: 'The Rogue AI also shows as a Saboteur. You can tell the others the truth, or not.' };
+}
+
+function ownRole(game, me) {
   const named = (role) => game.players.filter((p) => p.id !== me.id && p.role === role).map((p) => p.name);
   const small = game.players.length <= 6;
   if (me.role === 'loyalist') {
@@ -48,6 +66,7 @@ export function news(log, nameOf) {
       case 'vote': {
         const yes = Object.values(entry.votes).filter(Boolean).length;
         const no = Object.keys(entry.votes).length - yes;
+        if (yes === no) return `The vote on ${captain} and ${engineer} tied at ${yes}, so it failed.`;
         return entry.elected ? `${captain} and ${engineer} approved, ${yes} to ${no}.` : `${captain} and ${engineer} rejected, ${no} to ${yes}.`;
       }
       case 'enact': return entry.chaos ? `The ship acted alone and passed ${DIRECTIVE[entry.card]}.` : `They passed ${DIRECTIVE[entry.card]}.`;
@@ -76,7 +95,7 @@ export function winText(game, nameOf) {
 }
 
 /** The heading for a player who has nothing to do right now. */
-export function waitingText(game, you, nameOf) {
+export function waitingText(game, nameOf) {
   const captain = nameOf(game.captain);
   switch (game.phase) {
     case 'nominate': return `${captain} is choosing an Engineer`;
@@ -87,6 +106,11 @@ export function waitingText(game, you, nameOf) {
     case 'discard': return `${captain} is discarding one of three directives`;
     case 'enact': return `${nameOf(game.engineer)} is choosing between two directives`;
     case 'vetoReply': return `${captain} is deciding whether to scrap both directives`;
-    default: return game.captain === you ? 'Your Captain’s power is being used' : `${captain} is using a Captain’s power`;
+    case 'peek': return `${captain} is looking at the next three directives`;
+    case 'investigate': return `${captain} is choosing someone to inspect`;
+    case 'investigateResult': return `${captain} is reading what the inspection shows`;
+    case 'special': return `${captain} is naming the next Captain`;
+    case 'airlock': return `${captain} is choosing who goes out of the airlock`;
+    default: return '';
   }
 }

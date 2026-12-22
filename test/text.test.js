@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import { createGame, act } from '../engine.js';
 import { viewFor } from '../view.js';
 import { botAction } from '../bots.js';
-import { roleText, news, driftText, winText, waitingText } from '../public/text.js';
-import { seeded, names, rigged } from './helpers.js';
+import { roleText, inspectionText, news, driftText, winText, waitingText } from '../public/text.js';
+import { seeded, names, rigged, elect, pass } from './helpers.js';
 
 const textFor = (game, id) => {
   const view = viewFor(game, id);
@@ -32,6 +32,19 @@ test('no role stands out from across the table: same number of lines, no missing
   }
 });
 
+test('an inspection shows a team, never that someone is the AI, and stays readable later', () => {
+  for (const [target, team] of [['p1', 'Loyalist'], ['p8', 'Saboteur']]) {
+    const game = rigged(9, ['sabotage', 'sabotage', 'sabotage']);
+    elect(game, 'p2');
+    pass(game, 'sabotage');
+    act(game, 'p0', { type: 'investigate', value: target });
+    const { name, heading } = inspectionText(viewFor(game, 'p0'), 'p0');
+    assert.equal(heading, `${name} is a ${team}`);
+    assert.ok(textFor(game, 'p0').facts.includes(`You inspected ${name}: ${team}`));
+    assert.equal(textFor(game, 'p3').facts.length, 2);
+  }
+});
+
 test('every moment of a game has a full sentence', () => {
   const seen = new Set();
   for (let seed = 0; seed < 150; seed++) {
@@ -40,7 +53,7 @@ test('every moment of a game has a full sentence', () => {
     const nameOf = (id) => game.players.find((p) => p.id === id)?.name ?? '';
     while (game.phase !== 'over') {
       const view = viewFor(game, 'p0');
-      const lines = [...news(view.log, nameOf), waitingText(view, 'p0', nameOf), driftText(view.drift)];
+      const lines = [...news(view.log, nameOf), waitingText(view, nameOf), driftText(view.drift)];
       for (const line of lines) assert.ok(line && !/undefined|null|^ |  | \.| ,/.test(line), JSON.stringify(line));
       for (const entry of view.log) seen.add(entry.type);
       const id = view.waitingFor[rng(view.waitingFor.length)];

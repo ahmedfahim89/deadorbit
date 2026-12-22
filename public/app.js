@@ -1,5 +1,5 @@
 // The phone. The server sends the whole picture after every change (see server.js); this file draws it.
-import { roleText, news, driftText, winText, waitingText, plural } from './text.js';
+import { roleText, inspectionText, news, driftText, winText, waitingText, plural } from './text.js';
 
 const TITLE = 'Dead Orbit';
 const MIN_PLAYERS = 5;
@@ -26,7 +26,9 @@ let room = null;      // the last state from the server
 let message = '';     // an error to show
 let pending = false;  // an action is on its way, so the buttons wait
 let picked = null;    // the player or card chosen but not confirmed yet
-let moment = '';      // changes when the game moves on, which drops `picked`
+let looked = false;   // the secret on screen has been opened, so it can be confirmed
+let moment = '';      // changes when the game moves on, which drops `picked` and `looked`
+let ending = false;   // the host is being asked whether to end the game
 let replaced = false; // this seat is open somewhere else
 
 // ---- Connection ----
@@ -86,15 +88,18 @@ function receive(data) {
     message = data.message;
     if (data.gone && seat) leave();
   } else if (seat) {
-    message = '';
+    message = room?.game && room.game.phase !== 'over' && !data.game ? 'The host ended the game.' : '';
     room = data;
     if (!room.game) {
-      roleScreen.looked = false;
+      ending = false;
       if (seat.ready) saveSeat({ ...seat, ready: false });
     }
     const { game } = room;
     const now = game ? `${game.phase} ${game.captain} ${game.log.length}` : 'lobby';
-    if (now !== moment) picked = null;
+    if (now !== moment && (seat.ready || !game)) {
+      picked = null;
+      looked = false;
+    }
     moment = now;
   }
   draw();
@@ -152,7 +157,7 @@ const MARKS = {
 };
 const mark = (name) => drawing('56 44', MARKS[name], true);
 
-const nameOf = (id) => room.players.find((p) => p.id === id)?.name ?? '';
+const nameOf = (id) => (room.game ?? room).players.find((p) => p.id === id)?.name ?? '';
 const me = () => room.game.players.find((p) => p.id === room.you);
 
 const button = (id, label, onclick, { primary = false, off = false } = {}) => h(`button.btn${primary ? '.btn--primary' : ''}#${id}`, { onclick, disabled: off || pending }, label);
@@ -331,15 +336,21 @@ function roleFace() {
   return h('div.secret__face', {}, h('h1', {}, heading), h('p', {}, goal), h('ul', {}, facts.map((fact) => h('li', {}, fact))));
 }
 
-function roleScreen() {
-  const seatNumber = room.players.findIndex((p) => p.id === room.you) + 1;
-  const done = button('ready', 'I know my role', () => { saveSeat({ ...seat, ready: true }); draw(); }, { primary: true, off: !roleScreen.looked });
-  const plate = h('div.secret', {}, roleFace());
+/** A secret under its cover. `done` can be tapped once the player has looked. */
+function covered(title, face, done) {
+  const plate = h('div.secret', {}, face);
   plate.append(holdable(
-    h('button.cover#cover', {}, h('strong', {}, 'Your role'), h('span', {}, 'Shield your screen, then press and hold.')),
-    () => { plate.classList.add('secret--open'); roleScreen.looked = true; done.disabled = false; },
+    h('button.cover#cover', {}, h('strong', {}, title), h('span', {}, 'Shield your screen, then press and hold.')),
+    () => { plate.classList.add('secret--open'); looked = true; done.disabled = false; },
     () => plate.classList.remove('secret--open'),
   ));
+  return plate;
+}
+
+function roleScreen() {
+  const seatNumber = room.players.findIndex((p) => p.id === room.you) + 1;
+  const done = button('ready', 'I know my role', () => { saveSeat({ ...seat, ready: true }); looked = false; draw(); }, { primary: true, off: !looked });
+  const plate = covered('Your role', roleFace(), done);
   return [bar(h('span', {}, `${me().name}, seat ${seatNumber} of ${room.players.length}`)), h('div.screen__body', {}, plate), h('div.dock', {}, done)];
 }
 
@@ -364,7 +375,7 @@ function hull(running = true) {
   const step = Math.min(drift, 2);
   return h('section.hull', { 'aria-label': 'Ship status' },
     track('Repairs', 'repair', repairs, 5),
-    track('Sabotage', 'sabotage', sabotages, 6, powers.map((power, i) => (i === 5 ? 'Ship lost' : POWER_NAMES[power]))),
+    track('Sabotage', 'sabotage', sabotages, 6, powers.map((power, i) => (i === 5 ? 'Ship lost' : i === 4 ? 'Airlock and veto' : POWER_NAMES[power]))),
     running && h('div.drift', {},
       h('div', {}, h('div.track__head', {}, h('h2', {}, 'Drift'), h('span.num.quiet', {}, `${drift} of 3`)), h('p', {}, driftText(drift))),
       drawing('132 52', `<path d="M1 15h32v12h32v12h32v12h34"/><rect x="${11 + step * 32}" y="${4 + step * 12}" width="11" height="11"/>`)));
@@ -387,19 +398,32 @@ function crewList(choices) {
     const office = p.id === game.captain ? ' Captain' : p.id === game.engineer ? ' Engineer' : '';
     const label = h('span.crew__name', {}, p.name, p.id === room.you && ' (you)', office && h('span.crew__office', {}, office));
     const served = game.phase === 'nominate' && p.alive && p.id !== game.captain && (p.id === game.lastEngineer || p.id === game.lastCaptain);
-    const [text, strong] = choices && served && !choices.includes(p.id) ? ['Just served'] : crewState(p);
+    const inspected = game.phase === 'investigate' && game.log.some((entry) => entry.type === 'investigate' && entry.target === p.id);
+    const barred = choices && !choices.includes(p.id) && (served ? 'Just served' : inspected && 'Inspected before');
+    const [text, strong] = barred ? [barred] : crewState(p);
     const state = h(`span.crew__state${strong ? '.crew__state--wait' : ''}`, {}, text);
     if (!choices?.includes(p.id)) return h(`li${p.alive ? '' : '.crew--out'}`, {}, label, state);
     return h('li', {}, h(`button.crew__pick#pick-${p.id}`, { 'aria-pressed': String(picked === p.id), onclick: () => { picked = p.id; draw(); } }, label, h('span.crew__state', {}, picked === p.id ? 'Chosen' : text)));
   }));
 }
 
-/** The directives in my hand: face down until held, chosen by position. */
-function handOf(cards) {
-  return h('div.hand', {}, cards.map((card, i) => h(`button.card#card-${i}`, { 'aria-pressed': String(picked === i), onclick: () => { picked = i; draw(); } },
+/** Directives, face down until held. In a hand they are chosen by position; in a peek only looked at. */
+function cardRow(cards, choosing) {
+  return h('div.hand', {}, cards.map((card, i) => h(choosing ? `button.card#card-${i}` : 'div.card', choosing ? { 'aria-pressed': String(picked === i), onclick: () => { picked = i; draw(); } } : {},
     h('span.measure', {}, String(i + 1)),
     h('span.card__face', {}, mark(card), card === 'repair' ? 'Repair' : 'Sabotage'))));
 }
+
+const lookAt = (row, seen) => holdable(h('button.btn.hold#look', {}, 'Hold to look'), () => { row.classList.add('hand--open'); seen?.(); }, () => row.classList.remove('hand--open'));
+
+/** Every phase where the Captain picks a person works the same way: tap a name, then confirm. */
+const CHOICES = {
+  nominate: { heading: 'Captain, choose your Engineer', verb: (name) => `Nominate ${name}` },
+  investigate: { heading: 'Captain, inspect someone', note: 'Only you will see which team they are on.', verb: (name) => `Inspect ${name}` },
+  special: { heading: 'Captain, name the next Captain', note: 'After their turn, the order goes on from your seat.', verb: (name) => `Name ${name}` },
+  airlock: { heading: 'Captain, send someone out of the airlock', note: 'They are out for the rest of the game.', verb: (name) => `Send ${name} out` },
+};
+
 
 function gameScreen() {
   const { game } = room;
@@ -411,26 +435,50 @@ function gameScreen() {
 
   if (!me().alive) {
     dock = [h('h1', {}, 'You are outside the ship'), h('p', {}, 'Watch in silence. You can’t vote or talk about the game.')];
-  } else if (game.phase === 'nominate' && mine) {
+  } else if (mine && CHOICES[game.phase]) {
+    const { heading, note, verb } = CHOICES[game.phase];
     body.push(crewList(game.actions.map((a) => a.value)));
-    dock = [h('h1', {}, 'Captain, choose your Engineer'), danger, button('nominate', picked ? `Nominate ${nameOf(picked)}` : 'Tap a name above', () => act('nominate', picked), { primary: true, off: !picked })];
+    dock = [h('h1', {}, heading), note && h('p', {}, note), danger,
+      button('choose', picked ? verb(nameOf(picked)) : 'Tap a name above', () => act(game.phase, picked), { primary: true, off: !picked })];
   } else if (game.phase === 'vote' && mine) {
     dock = [h('h1', {}, `${nameOf(game.captain)} as Captain, ${nameOf(game.engineer)} as Engineer?`), danger,
       h('div.dock__pair', {}, button('approve', 'Approve', () => act('vote', true)), button('reject', 'Reject', () => act('vote', false)))];
   } else if (game.hand) {
     const discarding = game.phase === 'discard';
-    const hand = handOf(game.hand);
+    const hand = cardRow(game.hand, true);
     body.push(hand);
-    const look = holdable(h('button.btn.hold#look', {}, 'Hold to look'), () => hand.classList.add('hand--open'), () => hand.classList.remove('hand--open'));
+    const canVeto = game.actions.some((a) => a.type === 'veto');
     const verb = discarding ? 'Discard' : 'Enact';
     dock = [h('h1', {}, discarding ? `Discard one, pass two to ${nameOf(game.engineer)}` : 'Enact one, discard the other'),
-      h('div.dock__pair', {}, look, button('play', picked === null ? 'Tap a card' : `${verb} card ${picked + 1}`, () => act(game.phase, picked), { primary: true, off: picked === null }))];
+      h('div.dock__pair', {}, lookAt(hand), button('play', picked === null ? 'Tap a card' : `${verb} card ${picked + 1}`, () => act(game.phase, picked), { primary: true, off: picked === null })),
+      canVeto && button('veto', 'Ask the Captain to scrap both', () => act('veto', true))];
+  } else if (mine && game.phase === 'vetoReply') {
+    dock = [h('h1', {}, `${nameOf(game.engineer)} asks to scrap both directives`), h('p', {}, 'If you agree, it counts as a failed vote and drift goes up.'),
+      h('div.dock__pair', {}, button('agree', 'Agree', () => act('vetoReply', true)), button('refuse', 'Refuse', () => act('vetoReply', false)))];
+  } else if (game.peek) {
+    const row = cardRow(game.peek, false);
+    const done = button('done', 'Done', () => act('done', true), { primary: true, off: !looked });
+    body.push(row);
+    dock = [h('h1', {}, 'The next three directives'), h('p', {}, 'Card 1 is drawn first. Only you see them.'),
+      h('div.dock__pair', {}, lookAt(row, () => { looked = true; done.disabled = false; }), done)];
+  } else if (mine && game.phase === 'investigateResult') {
+    const { name, heading, note } = inspectionText(game, room.you);
+    const done = button('done', 'Done', () => act('done', true), { primary: true, off: !looked });
+    return [bar(h('span', {}, ...roleHold())), h('div.screen__body', {}, covered(name, h('div.secret__face', {}, h('h1', {}, heading), h('p', {}, note)), done)), h('div.dock', {}, errorLine(), done)];
   } else {
-    dock = [h('h1', {}, waitingText(game, room.you, nameOf))];
+    const away = game.waitingFor.filter((id) => !room.players.find((p) => p.id === id).online).map(nameOf);
+    dock = [h('h1', {}, waitingText(game, nameOf)), away.length > 0 && h('p', {}, `Offline: ${away.join(', ')}. The game waits until they are back.`)];
   }
   if (body.length === 1) body.push(crewList());
   const lines = news(game.log, nameOf);
   if (lines.length) body.unshift(h('div.news', { role: 'status' }, lines.map((line) => h('p', {}, line))));
+  if (room.host === room.you) { // a way out when someone has left for good
+    if (!ending) body.push(h('div', {}, button('end', 'End the game', () => { ending = true; draw(); })));
+    else {
+      dock = [h('h1', {}, 'End this game for everyone?'), h('p', {}, 'You all go back to the lobby, and no roles are shown.'),
+        h('div.dock__pair', {}, button('keep', 'Keep playing', () => { ending = false; draw(); }), button('confirm-end', 'End it', () => ask({ t: 'end' })))];
+    }
+  }
   return [bar(h('span', {}, ...roleHold())), h('div.screen__body', {}, body), h('div.dock', {}, errorLine(), dock)];
 }
 
@@ -445,7 +493,12 @@ function endScreen() {
       h('div.result', {}, h('h1', {}, heading), h('p', {}, reason)),
       hull(false),
       h('ol.crew', { 'aria-label': 'Everyone’s role' }, game.players.map((p) => h('li', {}, h('span.crew__name', {}, p.name, p.id === room.you && ' (you)'), h('span.crew__state.crew__state--wait', {}, ROLE_NAMES[p.role]))))),
-    h('div.dock', {}, button('again', 'Leave the room', () => { leave(); connect(); draw(); }, { primary: true })),
+    h('div.dock', {},
+      errorLine(),
+      room.host !== room.you && h('p', {}, `${nameOf(room.host)} can start another game.`),
+      h('div.dock__pair', {},
+        button('quit', 'Leave the room', () => ask({ t: 'remove', id: room.you })),
+        room.host === room.you && button('again', 'Play again', () => ask({ t: 'end' }), { primary: true }))),
   ];
 }
 

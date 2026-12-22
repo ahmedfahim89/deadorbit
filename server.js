@@ -6,6 +6,7 @@
 //   lobby: { t: 'remove', id } (host: anyone, others: themself), and for the host only
 //          { t: 'addBot' }, { t: 'seats', order: [ids] }, { t: 'start' }
 //   game:  { t: 'act', action }                         see engine.js
+//          { t: 'end' } (host) back to the lobby, during a game or after it; 'remove' also works after it
 // To a phone: { t: 'state', code, host, you, players, game } after every change, always complete (game is
 // null in the lobby), or { t: 'error', message, gone? }; gone = that seat no longer exists, forget the token.
 // The token is the only key to a seat and goes to its owner alone; ids are public.
@@ -35,8 +36,6 @@ const MAX_NAME = 16;
 const IDLE_MS = 30 * 60_000;     // an empty room is kept this long
 const HEARTBEAT_MS = 30_000;
 const MESSAGES_PER_BEAT = 300;   // per phone; far above what a person can tap
-// Until sprint 4 gives people screens for these, the server picks at random for them too.
-const AUTO_PHASES = ['peek', 'investigate', 'investigateResult', 'special', 'airlock', 'vetoReply'];
 const REPLACED = 4000;           // close code: this seat was opened somewhere else, do not reconnect
 
 /** A message to show the player; anything else thrown is a bug. */
@@ -94,12 +93,13 @@ export function startServer({ port = 3000, host, botDelay = 1200 } = {}) {
   function scheduleBot(room) {
     if (room.botTimer || !room.game) return;
     const waiting = () => room.players
-      .filter((p) => p.bot || AUTO_PHASES.includes(room.game.phase))
+      .filter((p) => p.bot)
       .map((p) => ({ id: p.id, view: viewFor(room.game, p.id) }))
       .filter(({ view }) => view.actions.length);
     if (!waiting().length) return;
     room.botTimer = setTimeout(() => {
       room.botTimer = null;
+      if (!room.game) return; // the host ended it
       // Look again: people may have acted meanwhile. More than one can only be waiting in a vote.
       for (const { id, view } of waiting()) act(room.game, id, botAction(view));
       broadcast(room);
@@ -219,8 +219,11 @@ export function startServer({ port = 3000, host, botDelay = 1200 } = {}) {
     if (type === 'act') {
       if (!room.game) throw new UserError('The game has not started');
       act(room.game, player.id, message.action);
+    } else if (type === 'end') {
+      hostOnly(room, player);
+      room.game = null;
     } else if (Object.hasOwn(LOBBY, type ?? '')) {
-      if (room.game) throw new UserError('The game has already started');
+      if (room.game && !(type === 'remove' && room.game.phase === 'over')) throw new UserError('The game has already started');
       LOBBY[type](room, player, message);
     } else {
       throw new UserError('Unknown message');
