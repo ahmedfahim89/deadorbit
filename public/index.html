@@ -14,6 +14,35 @@
 </head>
 <body>
 <main id="app" class="screen"></main>
+<p id="live" class="visually-hidden" role="status"></p>
+<dialog id="rules" aria-labelledby="rules-title">
+<h1 id="rules-title">How to play</h1>
+<p>Most of you are Loyalists. The rest are Saboteurs, and one more player is the Rogue AI, on their side. The Saboteurs know who is who. The Loyalists don’t. The Rogue AI knows its Saboteur only with 5 or 6 players.</p>
+<h2>How to win</h2>
+<dl>
+<dt>Loyalists</dt><dd>Pass five Repairs, or send the Rogue AI out of the airlock.</dd>
+<dt>Saboteurs</dt><dd>Pass six Sabotages, or get the Rogue AI made Engineer once three have passed.</dd>
+</dl>
+<h2>Each round</h2>
+<ol>
+<li>The next player in seat order is Captain, and picks an Engineer. The last Captain and Engineer to be approved can’t be picked. With five or fewer players left, that goes only for the Engineer.</li>
+<li>Everyone votes. More than half must approve.</li>
+<li>If the vote passes, the Captain draws three directives, discards one and passes two on. The Engineer enacts one of them.</li>
+<li>Three failed votes in a row, and the ship enacts the next directive alone.</li>
+</ol>
+<h2>Captain’s powers</h2>
+<p>Some Sabotages give the Captain a power, named under its place on the board.</p>
+<dl>
+<dt>Peek</dt><dd>See the next three directives.</dd>
+<dt>Inspect</dt><dd>See which team someone is on.</dd>
+<dt>Election</dt><dd>Name the next Captain.</dd>
+<dt>Airlock</dt><dd>Put someone out of the game.</dd>
+<dt>Veto</dt><dd>After five Sabotages, the Engineer can ask the Captain to scrap both directives.</dd>
+</dl>
+<h2>At the table</h2>
+<p>Talk, accuse and lie as much as you like. Two limits: never show your screen, and say nothing about the directives until one has passed.</p>
+<button type="button" class="btn" id="rules-close">Close</button>
+</dialog>
 <p id="offline" class="offline" role="status" hidden>Connection lost. Reconnecting…</p>
 <noscript>Dead Orbit needs JavaScript to run.</noscript>
 </body>

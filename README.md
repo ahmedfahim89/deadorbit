@@ -14,7 +14,7 @@ npm start
 npm test
 ```
 
-The game is then on http://localhost:3000. Set `PORT` to use another port, or `HOST=127.0.0.1` to keep it to this computer.
+The game is then on http://localhost:3000. For phones, use the network address that `npm start` prints: they must be on the same Wi-Fi, and the firewall must let Node in. Set `PORT` to use another port, or `HOST=127.0.0.1` to keep it to this computer.
 
 ## Code
 
@@ -23,5 +23,9 @@ The game is then on http://localhost:3000. Set `PORT` to use another port, or `H
 - `server.js`: pages, rooms and connections (messages are listed at the top)
 - `bots.js`: random players that fill empty seats
 - `public/`: the phone screens; `app.js` draws them, `text.js` holds every sentence about the game
+
+## Licence
+
+The name, text and drawings were made for this game. The code has no open licence yet, so please ask before reusing it.
 
 The fonts are Geist and Geist Mono, under the SIL Open Font License (`public/geist-license.txt`).

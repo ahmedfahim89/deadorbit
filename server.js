@@ -13,6 +13,7 @@
 import { createServer } from 'node:http';
 import { readFile, readdir } from 'node:fs/promises';
 import { randomBytes, randomInt } from 'node:crypto';
+import { networkInterfaces } from 'node:os';
 import { extname, join } from 'node:path';
 import { WebSocketServer } from 'ws';
 import { createGame, act, RuleError, MIN_PLAYERS, MAX_PLAYERS } from './engine.js';
@@ -301,4 +302,8 @@ export function startServer({ port = 3000, host, botDelay = 1200 } = {}) {
 if (import.meta.main) {
   const { port } = await startServer({ port: Number(process.env.PORT) || 3000, host: process.env.HOST });
   console.log(`Dead Orbit is on http://localhost:${port}`);
+  if (!process.env.HOST) {
+    const addresses = Object.values(networkInterfaces()).flat().filter((a) => a.family === 'IPv4' && !a.internal);
+    for (const { address } of addresses) console.log(`For phones on the same network: http://${address}:${port}`);
+  }
 }

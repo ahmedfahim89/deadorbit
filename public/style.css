@@ -12,6 +12,11 @@
 .measure { font-family: var(--font-outlier); font-variant-numeric: tabular-nums; }
 .quiet { color: var(--color-muted); }
 
+/* Tight tracking is for the big heads only */
+h2 { letter-spacing: -0.01em; }
+.crew-head { display: grid; gap: var(--space-2xs); margin-bottom: var(--space-sm); }
+[tabindex="-1"]:focus { outline: none; }
+
 /* Status bar */
 .bar { display: flex; align-items: center; justify-content: space-between; min-height: 56px; padding: 0 var(--space-md); border-bottom: var(--rule-hair) solid var(--color-rule); font-size: var(--text-sm); color: var(--color-muted); }
 .bar strong { font-weight: 500; color: var(--color-ink); }
@@ -54,14 +59,35 @@
 .crew__state--wait { color: var(--color-ink); }
 
 /* A row that can be chosen */
-.crew--choose li { min-height: 44px; padding-inline: var(--space-sm); }
+.crew--choose { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: var(--space-xs); }
+.crew--choose li, .crew__pick { grid-template-columns: minmax(0, 1fr); align-content: center; gap: 0; min-height: 52px; }
+.crew--choose li { padding-inline: var(--space-sm); }
 .crew--choose li:has(.crew__pick) { display: block; padding: 0; }
-.crew__pick { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--space-sm); width: 100%; min-height: 44px; padding: 0 var(--space-sm); border: 0; background: var(--color-paper-2); color: var(--color-ink); text-align: left; cursor: pointer; }
+.crew__pick { display: grid; width: 100%; padding: 0 var(--space-sm); border: 0; background: var(--color-paper-2); color: var(--color-ink); text-align: left; cursor: pointer; }
+.crew--choose li:not(:has(.crew__pick)) .crew__name { font-weight: 400; color: var(--color-muted); }
 .crew__pick:active { transform: translateY(1px); }
 .crew__pick:focus-visible { outline: 2px solid var(--color-focus); outline-offset: -2px; }
 .crew__pick[aria-pressed="true"] { background: var(--color-ink); color: var(--color-paper); }
 .crew__pick[aria-pressed="true"] :is(.crew__office, .crew__state) { color: var(--color-paper); }
 .crew--out .crew__name { color: var(--color-muted); text-decoration: line-through; }
+
+/* A quiet text control */
+.link { min-height: 44px; padding: 0; border: 0; background: none; color: var(--color-ink-2); font-weight: 500; text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 0.2em; cursor: pointer; }
+.link:active { transform: translateY(1px); }
+.link:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; }
+.link:disabled { opacity: 0.55; cursor: not-allowed; }
+.foot { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: var(--space-md); }
+
+/* How to play */
+#rules { width: 100%; max-width: var(--container); height: 100dvh; max-height: none; margin: 0 auto; padding: var(--space-lg) var(--space-md) max(var(--space-lg), env(safe-area-inset-bottom)); border: 0; background: var(--color-paper); color: var(--color-ink-2); overscroll-behavior: contain; }
+#rules::backdrop { background: var(--color-paper-3); }
+#rules h1 { margin-bottom: var(--space-md); font-size: var(--text-3xl); color: var(--color-ink); }
+#rules h2 { margin: var(--space-lg) 0 var(--space-xs); padding-top: var(--space-md); border-top: var(--rule-hair) solid var(--color-rule); color: var(--color-ink); }
+#rules dl { display: grid; grid-template-columns: 6rem minmax(0, 1fr); gap: var(--space-xs) var(--space-sm); margin: var(--space-xs) 0 0; }
+#rules dt { font-weight: 500; color: var(--color-ink); }
+#rules dd { margin: 0; }
+#rules ol { display: grid; gap: var(--space-xs); margin: 0; padding-left: var(--space-lg); }
+#rules .btn { width: 100%; margin-top: var(--space-xl); }
 
 /* What just happened */
 .news { display: grid; gap: var(--space-2xs); color: var(--color-ink-2); }
@@ -133,6 +159,7 @@ div.card { cursor: default; }
 
 /* Hover only where there is a real pointer: on a phone it would stick after a tap */
 @media (hover: hover) {
+  .link:enabled:hover { color: var(--color-ink); }
   .btn:enabled:hover { background: var(--color-paper-2); }
   .btn--primary:enabled:hover { background: var(--color-focus); }
   .crew__pick:enabled:hover { background: var(--color-rule-2); }
