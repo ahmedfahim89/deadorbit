@@ -1,0 +1,221 @@
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { request } from 'node:http';
+import { WebSocket } from 'ws';
+import { startServer } from '../server.js';
+import { botAction } from '../bots.js';
+
+let server;
+before(async () => { server = await startServer({ port: 0, host: '127.0.0.1', botDelay: 0 }); });
+after(() => server.close());
+
+/** A phone: keeps every message, and can wait for one that matches. */
+async function phone() {
+  const socket = new WebSocket(`ws://127.0.0.1:${server.port}`);
+  const all = [];
+  const waiters = new Set();
+  let read = 0;
+  socket.on('message', (data) => {
+    all.push(JSON.parse(data));
+    for (const check of waiters) check();
+  });
+  const self = {
+    socket,
+    all,
+    send: (message) => socket.send(typeof message === 'string' ? message : JSON.stringify(message)),
+    /** The next unread message that passes `match`. */
+    next: (match) => new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { waiters.delete(check); reject(new Error(`No such message: ${match}`)); }, 5000);
+      function check() {
+        while (read < all.length) {
+          const message = all[read++];
+          if (!match(message)) continue;
+          clearTimeout(timer);
+          waiters.delete(check);
+          resolve(message);
+          return;
+        }
+      }
+      waiters.add(check);
+      check();
+    }),
+    state: (match = () => true) => self.next((m) => m.t === 'state' && match(m)),
+    error: () => self.next((m) => m.t === 'error'),
+  };
+  await new Promise((resolve, reject) => { socket.once('open', resolve); socket.once('error', reject); });
+  return self;
+}
+
+async function enter(message) {
+  const p = await phone();
+  p.send(message);
+  Object.assign(p, await p.next((m) => m.t === 'joined'));
+  return p;
+}
+
+const create = (name = 'Host') => enter({ t: 'create', name });
+const join = (code, name) => enter({ t: 'join', code, name });
+
+async function roomWithBots(size) {
+  const host = await create();
+  for (let i = 1; i < size; i++) host.send({ t: 'addBot' });
+  await host.state((m) => m.players.length === size);
+  return host;
+}
+
+test('static files: the page is served, nothing outside public/ is', async () => {
+  const get = (path) => new Promise((resolve, reject) => {
+    request({ host: '127.0.0.1', port: server.port, path }, (res) => { res.resume(); resolve(res); }).on('error', reject).end();
+  });
+  const page = await get('/?room=ABCD');
+  assert.equal(page.statusCode, 200);
+  assert.match(page.headers['content-type'], /text\/html/);
+  for (const path of ['/server.js', '/../server.js', '/..%2fserver.js', '/..\\server.js', '/%', '//']) {
+    assert.equal((await get(path)).statusCode, 404, path);
+  }
+});
+
+test('players join by code, in any case, and names are checked', async () => {
+  const host = await create();
+  assert.match(host.code, /^[A-HJ-NP-Z]{4}$/);
+  const guest = await join(host.code.toLowerCase(), '  Mona \u200B Ali ');
+  const { players, host: hostId, game } = await guest.state();
+  assert.deepEqual(players.map((p) => p.name), ['Host', 'Mona Ali']);
+  assert.equal(hostId, host.id);
+  assert.equal(game, null);
+  const third = await phone();
+  for (const name of ['', '   ', 'x'.repeat(17), 'HOST', 42, null]) {
+    third.send({ t: 'join', code: host.code, name });
+    await third.error();
+  }
+  third.send({ t: 'join', code: 'ZZZZZ', name: 'Lost' });
+  assert.equal((await third.error()).gone, true);
+});
+
+test('a room holds 10 players, and starts with 5 or more', async () => {
+  const host = await roomWithBots(4);
+  host.send({ t: 'start' });
+  assert.match((await host.error()).message, /at least 5/);
+  for (let i = 0; i < 6; i++) host.send({ t: 'addBot' });
+  await host.state((m) => m.players.length === 10);
+  host.send({ t: 'addBot' });
+  assert.match((await host.error()).message, /full/);
+});
+
+test('lobby controls belong to the host', async () => {
+  const host = await create();
+  const guest = await join(host.code, 'Guest');
+  for (const message of [{ t: 'addBot' }, { t: 'start' }, { t: 'seats', order: [guest.id, host.id] }, { t: 'remove', id: host.id }]) {
+    guest.send(message);
+    assert.match((await guest.error()).message, /Only the host/);
+  }
+  host.send({ t: 'seats', order: [guest.id, host.id] });
+  assert.equal((await host.state((m) => m.players[0].id === guest.id)).players.length, 2);
+  for (const order of [[guest.id, guest.id], [guest.id], null, [guest.id, 'nobody']]) {
+    host.send({ t: 'seats', order });
+    assert.deepEqual((await host.state()).players.map((p) => p.id), [guest.id, host.id]);
+  }
+  host.send({ t: 'remove', id: guest.id });
+  assert.equal((await guest.error()).gone, true);
+  assert.equal((await host.state()).players.length, 1);
+});
+
+test('when the host leaves the lobby, someone else becomes host; an empty room is dropped', async () => {
+  const host = await create();
+  const guest = await join(host.code, 'Guest');
+  host.send({ t: 'remove', id: host.id });
+  assert.equal((await guest.state((m) => m.players.length === 1)).host, guest.id);
+  guest.send({ t: 'remove', id: guest.id });
+  await guest.error();
+  assert.equal(server.rooms.has(host.code), false);
+});
+
+test('a token never reaches anyone but its owner, and an id does not open a seat', async () => {
+  const host = await create();
+  const guest = await join(host.code, 'Guest');
+  await host.state((m) => m.players.length === 2);
+  assert.ok(!JSON.stringify(host.all).includes(guest.token));
+  assert.ok(!JSON.stringify(guest.all).includes(host.token));
+  const thief = await phone();
+  for (const token of [host.id, '', null, undefined, {}]) {
+    thief.send({ t: 'resume', code: host.code, token });
+    assert.equal((await thief.error()).gone, true);
+  }
+});
+
+test('a bot seat cannot be taken over', async () => {
+  const host = await roomWithBots(5);
+  const thief = await phone();
+  thief.send({ t: 'resume', code: host.code, token: null });
+  assert.equal((await thief.error()).gone, true);
+});
+
+test('a lost phone shows as offline and comes back to the same seat; a second copy replaces the first', async () => {
+  const host = await create();
+  const guest = await join(host.code, 'Guest');
+  guest.socket.terminate();
+  await host.state((m) => m.players[1]?.online === false);
+  const back = await phone();
+  back.send({ t: 'resume', code: host.code, token: guest.token });
+  assert.equal((await back.state()).you, guest.id);
+  const closed = new Promise((resolve) => { back.socket.once('close', resolve); });
+  const copy = await phone();
+  copy.send({ t: 'resume', code: host.code, token: guest.token });
+  assert.equal((await copy.state()).players[1].online, true);
+  assert.equal(await closed, 4000);
+  host.send({ t: 'addBot' });
+  assert.equal((await copy.state((m) => m.players.length === 3)).players[1].online, true); // the old close did not mark it offline
+});
+
+test('bad messages get an error and never stop the server', async () => {
+  const p = await phone();
+  for (const message of ['nonsense', 'null', '[]', '5', '{"t":"constructor"}', '{"t":"__proto__"}', '{"t":["create"]}', '{"t":"act"}']) {
+    p.send(message);
+    await p.error();
+  }
+  const host = await roomWithBots(5);
+  host.send({ t: 'act', action: {} });
+  assert.match((await host.error()).message, /not started/);
+  host.send({ t: 'start' });
+  await host.state((m) => m.game);
+  for (const action of [null, undefined, 'vote', { type: 'constructor' }, { type: 'discard', value: 99 }]) {
+    host.send({ t: 'act', action });
+    await host.error();
+  }
+  host.send({ t: 'addBot' });
+  assert.match((await host.error()).message, /already started/);
+  const late = await phone();
+  late.send({ t: 'join', code: host.code, name: 'Late' });
+  assert.match((await late.error()).message, /already started/);
+});
+
+test('a phone that floods the server is cut off', async () => {
+  const p = await phone();
+  const closed = new Promise((resolve) => { p.socket.once('close', resolve); });
+  for (let i = 0; i < 301; i++) p.send('x');
+  assert.equal(await closed, 1008);
+});
+
+for (const size of [5, 7, 10]) {
+  test(`one person and ${size - 1} bots finish a game, with a lost connection on the way`, async () => {
+    let me = await roomWithBots(size);
+    const { code, token } = me;
+    me.send({ t: 'start' });
+    let moves = 0;
+    for (;;) {
+      const { game } = await me.state((m) => m.game && (m.game.phase === 'over' || m.game.actions.length));
+      if (game.phase === 'over') {
+        assert.ok(game.winner);
+        assert.ok(game.players.every((p) => p.role));
+        break;
+      }
+      if (moves++ === 2) {
+        me.socket.terminate();
+        me = await phone();
+        me.send({ t: 'resume', code, token });
+        continue;
+      }
+      me.send({ t: 'act', action: botAction(game) });
+    }
+  });
+}
