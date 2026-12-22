@@ -21,7 +21,7 @@ import { botAction } from './bots.js';
 const PUBLIC = join(import.meta.dirname, 'public');
 const TYPES = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
-  '.svg': 'image/svg+xml', '.png': 'image/png', '.woff2': 'font/woff2',
+  '.svg': 'image/svg+xml', '.png': 'image/png', '.woff2': 'font/woff2', '.txt': 'text/plain; charset=utf-8',
 };
 const HEADERS = {
   'Cache-Control': 'no-cache',
@@ -35,6 +35,8 @@ const MAX_NAME = 16;
 const IDLE_MS = 30 * 60_000;     // an empty room is kept this long
 const HEARTBEAT_MS = 30_000;
 const MESSAGES_PER_BEAT = 300;   // per phone; far above what a person can tap
+// Until sprint 4 gives people screens for these, the server picks at random for them too.
+const AUTO_PHASES = ['peek', 'investigate', 'investigateResult', 'special', 'airlock', 'vetoReply'];
 const REPLACED = 4000;           // close code: this seat was opened somewhere else, do not reconnect
 
 /** A message to show the player; anything else thrown is a bug. */
@@ -77,23 +79,29 @@ export function startServer({ port = 3000, host, botDelay = 1200 } = {}) {
     const players = room.players.map((p) => ({ id: p.id, name: p.name, bot: p.bot, online: p.bot || !!p.socket }));
     for (const p of room.players) {
       if (!p.socket) continue;
-      send(p.socket, { t: 'state', code: room.code, host: room.host, you: p.id, players, game: room.game && viewFor(room.game, p.id) });
+      send(p.socket, { t: 'state', code: room.code, host: hostOf(room), you: p.id, players, game: room.game && viewFor(room.game, p.id) });
     }
     scheduleBot(room);
   }
 
-  /** One bot moves at a time, so people can follow what happens. */
+  /** Whoever runs the lobby. While the host's phone is away someone else can, so the room never gets stuck. */
+  function hostOf(room) {
+    const host = room.players.find((p) => p.id === room.host);
+    return (host?.socket ? host : room.players.find((p) => p.socket) ?? host)?.id;
+  }
+
+  /** Bots vote together; every other bot move comes alone, so people can follow what happens. */
   function scheduleBot(room) {
     if (room.botTimer || !room.game) return;
-    const waiting = () => {
-      const bot = room.players.find((p) => p.bot && viewFor(room.game, p.id).actions.length);
-      return bot && { bot, view: viewFor(room.game, bot.id) };
-    };
-    if (!waiting()) return;
+    const waiting = () => room.players
+      .filter((p) => p.bot || AUTO_PHASES.includes(room.game.phase))
+      .map((p) => ({ id: p.id, view: viewFor(room.game, p.id) }))
+      .filter(({ view }) => view.actions.length);
+    if (!waiting().length) return;
     room.botTimer = setTimeout(() => {
       room.botTimer = null;
-      const next = waiting(); // look again: people may have acted meanwhile
-      if (next) act(room.game, next.bot.id, botAction(next.view));
+      // Look again: people may have acted meanwhile. More than one can only be waiting in a vote.
+      for (const { id, view } of waiting()) act(room.game, id, botAction(view));
       broadcast(room);
     }, botDelay);
   }
@@ -165,7 +173,7 @@ export function startServer({ port = 3000, host, botDelay = 1200 } = {}) {
 
   const LOBBY = {
     remove(room, me, { id }) {
-      if (id !== me.id && me.id !== room.host) throw new UserError('Only the host can remove players');
+      if (id !== me.id && me.id !== hostOf(room)) throw new UserError('Only the host can remove players');
       const player = room.players.find((p) => p.id === id);
       if (!player) return;
       room.players = room.players.filter((p) => p !== player);
@@ -197,7 +205,7 @@ export function startServer({ port = 3000, host, botDelay = 1200 } = {}) {
   };
 
   function hostOnly(room, me) {
-    if (me.id !== room.host) throw new UserError('Only the host can do that');
+    if (me.id !== hostOf(room)) throw new UserError('Only the host can do that');
   }
 
   function handle(socket, message) {

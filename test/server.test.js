@@ -130,6 +130,29 @@ test('when the host leaves the lobby, someone else becomes host; an empty room i
   assert.equal(server.rooms.has(host.code), false);
 });
 
+test('while the host is offline someone else runs the lobby, and the host gets it back', async () => {
+  const host = await create();
+  const guest = await join(host.code, 'Guest');
+  host.socket.terminate();
+  assert.equal((await guest.state((m) => !m.players[0].online)).host, guest.id);
+  guest.send({ t: 'addBot' });
+  await guest.state((m) => m.players.length === 3);
+  const back = await phone();
+  back.send({ t: 'resume', code: host.code, token: host.token });
+  assert.equal((await back.state()).host, host.id);
+  guest.send({ t: 'addBot' });
+  assert.match((await guest.error()).message, /Only the host/);
+});
+
+test('bots vote together, before the people have', async () => {
+  const host = await roomWithBots(6);
+  host.send({ t: 'start' });
+  const first = await host.state((m) => m.game);
+  if (first.game.captain === host.id) host.send({ t: 'act', action: first.game.actions[0] });
+  const votes = await host.state((m) => m.game.phase === 'vote' && m.game.waitingFor.length < 6);
+  assert.deepEqual(votes.game.waitingFor, [host.id]);
+});
+
 test('a token never reaches anyone but its owner, and an id does not open a seat', async () => {
   const host = await create();
   const guest = await join(host.code, 'Guest');
