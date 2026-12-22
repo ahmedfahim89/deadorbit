@@ -64,6 +64,7 @@ h2 { letter-spacing: -0.01em; }
 .crew--choose li { padding-inline: var(--space-sm); }
 .crew--choose li:has(.crew__pick) { display: block; padding: 0; }
 .crew__pick { display: grid; width: 100%; padding: 0 var(--space-sm); border: 0; background: var(--color-paper-2); color: var(--color-ink); text-align: left; cursor: pointer; }
+.crew--choose li:not(:has(.crew__pick)) .crew__name { font-weight: 400; color: var(--color-muted); }
 .crew__pick:active { transform: translateY(1px); }
 .crew__pick:focus-visible { outline: 2px solid var(--color-focus); outline-offset: -2px; }
 .crew__pick[aria-pressed="true"] { background: var(--color-ink); color: var(--color-paper); }

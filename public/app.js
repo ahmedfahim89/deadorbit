@@ -193,8 +193,8 @@ function draw() {
     const same = document.getElementById(focused);
     if (same?.disabled && pending) heldFocus = focused;
     else {
-      const next = same && !same.disabled ? same : root.querySelector('.dock h1') ?? root.querySelector('h1, h2');
-      if (next !== same) {
+      const next = same && !same.disabled ? same : root.querySelector('.dock h1') ?? root.querySelector('#cover') ?? root.querySelector('h1, h2'); // #cover: never the secret under it
+      if (/^H/.test(next.tagName)) {
         next.id ||= 'step';
         next.tabIndex = -1;
       }
