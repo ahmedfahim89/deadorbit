@@ -165,6 +165,7 @@ const errorLine = () => h('p.error#error', { role: 'alert' }, message);
 let pressing = false;
 let waitingToDraw = false;
 let shutSecret = null;
+let releaseTimer = null;
 
 function draw() {
   if (pressing) {
@@ -182,21 +183,33 @@ function draw() {
   keepAwake();
 }
 
-function release() {
+function shutNow() {
   shutSecret?.();
   shutSecret = null;
+}
+function release() {
+  clearTimeout(releaseTimer);
+  shutNow();
   pressing = false;
   if (!waitingToDraw) return;
   waitingToDraw = false;
   draw();
 }
-const pressed = () => { pressing = true; };
-const releaseSoon = () => setTimeout(release); // after the click that this release causes
+function pressed() {
+  clearTimeout(releaseTimer);
+  pressing = true;
+}
+/** Secrets shut at once; redrawing waits for the click, which touchscreens send a moment later. */
+function lifted() {
+  shutNow();
+  clearTimeout(releaseTimer);
+  releaseTimer = setTimeout(release, 50);
+}
 document.addEventListener('pointerdown', pressed);
-document.addEventListener('pointerup', () => { shutSecret?.(); releaseSoon(); });
+document.addEventListener('pointerup', lifted);
 document.addEventListener('pointercancel', release);
 document.addEventListener('keydown', (event) => { if (event.key === ' ' || event.key === 'Enter') pressed(); });
-document.addEventListener('keyup', () => { shutSecret?.(); releaseSoon(); });
+document.addEventListener('keyup', lifted);
 window.addEventListener('blur', release);
 document.addEventListener('visibilitychange', release);
 
