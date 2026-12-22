@@ -8,7 +8,7 @@ const REPLACED = 4000; // the server's close code when this seat was opened some
 const root = document.getElementById('app');
 
 // ---- What this phone remembers ----
-const KEY = 'deadorbit.seat'; // { code, token, ready }; ready = the player has looked at their role
+const KEY = 'deadorbit.seat'; // { code, token, ready }; ready = the round whose role the player has looked at
 let seat = null;
 try { seat = JSON.parse(localStorage.getItem(KEY)); } catch { /* blocked or damaged storage: start fresh */ }
 const invited = new URLSearchParams(location.search).get('room')?.toUpperCase() ?? '';
@@ -80,7 +80,7 @@ function ask(data) {
 function receive(data) {
   pending = false;
   if (data.t === 'joined') {
-    saveSeat({ code: data.code, token: data.token, ready: false });
+    saveSeat({ code: data.code, token: data.token, ready: 0 });
     history.replaceState(null, '', `?room=${data.code}`);
     return; // the state follows at once
   }
@@ -90,13 +90,11 @@ function receive(data) {
   } else if (seat) {
     message = room?.game && room.game.phase !== 'over' && !data.game ? 'The host ended the game.' : '';
     room = data;
-    if (!room.game) {
-      ending = false;
-      if (seat.ready) saveSeat({ ...seat, ready: false });
-    }
-    const { game } = room;
-    const now = game ? `${game.phase} ${game.captain} ${game.log.length}` : 'lobby';
-    if (now !== moment && (seat.ready || !game)) {
+    const { game, round } = room;
+    if (!game) ending = false;
+    // Bots may play on while a player still reads their role: that is one moment for them.
+    const now = !game ? 'lobby' : seat.ready !== round ? `role ${round}` : `${round} ${game.phase} ${game.captain} ${game.log.length}`;
+    if (now !== moment) {
       picked = null;
       looked = false;
     }
@@ -242,7 +240,7 @@ function screen() {
   if (!room) return [h('div.screen__body', {}, h('p.quiet', { role: 'status' }, 'Finding your seat…')), h('div.dock', {}, button('forget', 'Leave this room', () => { leave(); connect(); draw(); }))];
   if (!room.game) return lobbyScreen();
   if (room.game.phase === 'over') return endScreen();
-  if (!seat.ready) return roleScreen();
+  if (seat.ready !== room.round) return roleScreen();
   return gameScreen();
 }
 
@@ -349,7 +347,7 @@ function covered(title, face, done) {
 
 function roleScreen() {
   const seatNumber = room.players.findIndex((p) => p.id === room.you) + 1;
-  const done = button('ready', 'I know my role', () => { saveSeat({ ...seat, ready: true }); looked = false; draw(); }, { primary: true, off: !looked });
+  const done = button('ready', 'I know my role', () => { saveSeat({ ...seat, ready: room.round }); looked = false; draw(); }, { primary: true, off: !looked });
   const plate = covered('Your role', roleFace(), done);
   return [bar(h('span', {}, `${me().name}, seat ${seatNumber} of ${room.players.length}`)), h('div.screen__body', {}, plate), h('div.dock', {}, done)];
 }

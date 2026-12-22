@@ -168,7 +168,9 @@ test('the host can end a game that is stuck, and a new one can start', async () 
   host.send({ t: 'remove', id: guest.id });
   await host.state((m) => m.players.length === 5);
   host.send({ t: 'start' });
-  assert.equal((await host.state((m) => m.game)).game.players.length, 5);
+  const second = await host.state((m) => m.game);
+  assert.equal(second.game.players.length, 5);
+  assert.equal(second.round, 2); // phones that slept through the lobby see that this is another game
 });
 
 test('after a game people can leave, and the rest can play again', async () => {
