@@ -219,3 +219,51 @@ for (const size of [5, 7, 10]) {
     }
   });
 }
+
+test('two people in one game: each phone gets its own view, and the game waits for a lost phone', async () => {
+  const host = await roomWithBots(4);
+  let guest = await join(host.code, 'Guest');
+  const people = [host, guest];
+  host.send({ t: 'start' });
+  const truth = () => server.rooms.get(host.code).game;
+
+  // Whoever is Captain nominates; then everyone but the guest votes.
+  const first = await host.state((m) => m.game);
+  const captain = people.find((p) => p.id === first.game.captain);
+  if (captain) captain.send({ t: 'act', action: first.game.actions[0] ?? (await captain.state((m) => m.game)).game.actions[0] });
+  await host.state((m) => m.game.phase === 'vote');
+  guest.socket.terminate();
+  host.send({ t: 'act', action: { type: 'vote', value: true } });
+  const waiting = await host.state((m) => m.game.waitingFor.length === 1);
+  assert.deepEqual(waiting.game.waitingFor, [guest.id]);
+  await new Promise((resolve) => { setTimeout(resolve, 100); }); // time for a bot to do something wrong
+  assert.equal(truth().phase, 'vote');
+  assert.equal(server.rooms.get(host.code).players.find((p) => p.id === guest.id).socket, null);
+
+  const back = await phone();
+  back.send({ t: 'resume', code: host.code, token: guest.token });
+  guest = Object.assign(back, { id: guest.id });
+  const voting = await guest.state();
+  assert.equal(voting.game.phase, 'vote');
+  guest.send({ t: 'act', action: { type: 'vote', value: true } });
+  await host.state((m) => m.game.phase !== 'vote');
+
+  // Play on to the end, then check every state either phone ever got.
+  await Promise.all([host, guest].map(async (p) => {
+    p.send({ t: 'resume' }); // refused inside a room; just proves an error does not disturb the game
+    let game = truth().phase === 'over' ? null : p.all.findLast((m) => m.t === 'state').game;
+    while (game && game.phase !== 'over') {
+      if (game.actions.length) p.send({ t: 'act', action: botAction(game) });
+      ({ game } = await p.state());
+    }
+  }));
+  for (const p of [host, guest]) {
+    const role = truth().players.find((x) => x.id === p.id).role;
+    for (const { you, game } of p.all.filter((m) => m.t === 'state' && m.game)) {
+      assert.equal(you, p.id);
+      assert.equal(game.players.find((x) => x.id === p.id).role, role);
+      const holds = (game.phase === 'discard' && game.captain === p.id) || (game.phase === 'enact' && game.engineer === p.id);
+      assert.equal(game.hand !== null, holds);
+    }
+  }
+});
