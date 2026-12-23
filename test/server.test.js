@@ -74,7 +74,13 @@ test('static files: the page is served, nothing outside public/ is', async () =>
   const page = await get('/?room=ABCD');
   assert.equal(page.statusCode, 200);
   assert.match(page.headers['content-type'], /text\/html/);
-  for (const path of ['/server.js', '/../server.js', '/..%2fserver.js', '/..\\server.js', '/%', '//']) {
+  const files = [...(await (await fetch(`http://127.0.0.1:${server.port}/`)).text()).matchAll(/(?:href|src)="([^"]+)"/g)].map((m) => m[1]);
+  assert.equal(files.length, 5);
+  for (const file of [...files, files[0].replace(/[^/]+$/, 'text.js')]) {
+    assert.match(file, /^\/v\/[0-9a-f]{10}\//); // a new version gets new addresses, whatever a host caches
+    assert.equal((await get(file)).statusCode, 200, file);
+  }
+  for (const path of ['/v/abc/server.js', '/v/abc/../server.js', '/server.js', '/../server.js', '/..%2fserver.js', '/..\\server.js', '/%', '//']) {
     assert.equal((await get(path)).statusCode, 404, path);
   }
 });

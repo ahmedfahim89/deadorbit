@@ -12,9 +12,9 @@
 // (game is null in the lobby; round counts the games in this room), or { t: 'error', message, gone? }; gone = that seat no longer exists, forget the token.
 // The token is the only key to a seat and goes to its owner alone; ids are public.
 import { createServer } from 'node:http';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { mkdir, readFile, readdir, rename, writeFile } from 'node:fs/promises';
-import { randomBytes, randomInt } from 'node:crypto';
+import { createHash, randomBytes, randomInt } from 'node:crypto';
 import { dirname, extname, join } from 'node:path';
 import { WebSocketServer } from 'ws';
 import { createGame, act, RuleError, MIN_PLAYERS, MAX_PLAYERS } from './engine.js';
@@ -22,6 +22,9 @@ import { viewFor } from './view.js';
 import { botAction } from './bots.js';
 
 const PUBLIC = join(import.meta.dirname, 'public');
+// Some hosts make browsers keep these files for days, so the page asks for them under /v/<version>/, which
+// changes with their content. Links between the files are relative and follow along.
+const VERSION = readdirSync(PUBLIC).sort().reduce((hash, name) => hash.update(name).update(readFileSync(join(PUBLIC, name))), createHash('sha256')).digest('hex').slice(0, 10);
 const TYPES = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
   '.svg': 'image/svg+xml', '.png': 'image/png', '.woff2': 'font/woff2', '.txt': 'text/plain; charset=utf-8',
@@ -78,13 +81,14 @@ export function startServer({ port = 3000, host, botDelay = 1200, saveTo } = {})
   // ---- Static files: only the names found in public/, so no path can leave it ----
   const http = createServer(async (req, res) => {
     try {
-      const name = req.url.split('?')[0].slice(1) || 'index.html';
+      const name = req.url.split('?')[0].replace(/^\/v\/[0-9a-f]+\//, '/').slice(1) || 'index.html';
       const found = (req.method === 'GET' || req.method === 'HEAD') && (await readdir(PUBLIC)).includes(name);
       if (!found) {
         res.writeHead(404, HEADERS).end('Not found');
         return;
       }
-      const body = await readFile(join(PUBLIC, name));
+      let body = await readFile(join(PUBLIC, name));
+      if (name === 'index.html') body = String(body).replace(/(href|src)="([\w-]+\.\w+)"/g, `$1="/v/${VERSION}/$2"`);
       res.writeHead(200, { ...HEADERS, 'Content-Type': TYPES[extname(name)] ?? 'application/octet-stream' });
       res.end(req.method === 'HEAD' ? undefined : body);
     } catch (error) {
