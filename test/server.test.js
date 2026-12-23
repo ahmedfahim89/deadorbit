@@ -1,6 +1,10 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { request } from 'node:http';
+import { spawn } from 'node:child_process';
+import { createServer, request } from 'node:http';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join as joinPath } from 'node:path';
 import { WebSocket } from 'ws';
 import { startServer } from '../server.js';
 import { botAction } from '../bots.js';
@@ -10,8 +14,8 @@ before(async () => { server = await startServer({ port: 0, host: '127.0.0.1', bo
 after(() => server.close());
 
 /** A phone: keeps every message, and can wait for one that matches. */
-async function phone() {
-  const socket = new WebSocket(`ws://127.0.0.1:${server.port}`);
+async function phone(port = server.port, visitor) {
+  const socket = new WebSocket(`ws://127.0.0.1:${port}`, { headers: visitor ? { 'X-Real-IP': visitor } : {} });
   const all = [];
   const waiters = new Set();
   let read = 0;
@@ -70,7 +74,13 @@ test('static files: the page is served, nothing outside public/ is', async () =>
   const page = await get('/?room=ABCD');
   assert.equal(page.statusCode, 200);
   assert.match(page.headers['content-type'], /text\/html/);
-  for (const path of ['/server.js', '/../server.js', '/..%2fserver.js', '/..\\server.js', '/%', '//']) {
+  const files = [...(await (await fetch(`http://127.0.0.1:${server.port}/`)).text()).matchAll(/(?:href|src)="([^"]+)"/g)].map((m) => m[1]);
+  assert.equal(files.length, 5);
+  for (const file of [...files, files[0].replace(/[^/]+$/, 'text.js')]) {
+    assert.match(file, /^\/v\/[0-9a-f]{10}\//); // a new version gets new addresses, whatever a host caches
+    assert.equal((await get(file)).statusCode, 200, file);
+  }
+  for (const path of ['/v/abc/server.js', '/v/abc/../server.js', '/server.js', '/../server.js', '/..%2fserver.js', '/..\\server.js', '/%', '//']) {
     assert.equal((await get(path)).statusCode, 404, path);
   }
 });
@@ -323,5 +333,96 @@ test('two people in one game: each phone gets its own view, and the game waits f
       const holds = (game.phase === 'discard' && game.captain === p.id) || (game.phase === 'enact' && game.engineer === p.id);
       assert.equal(game.hand !== null, holds);
     }
+  }
+});
+
+test('a running game survives a restart, with every seat and role; a damaged file only means no rooms', async () => {
+  const folder = await mkdtemp(joinPath(tmpdir(), 'orbit-'));
+  const options = { port: 0, host: '127.0.0.1', botDelay: 60_000, saveTo: joinPath(folder, 'data', 'rooms.json') };
+  let first = await startServer(options);
+  try {
+    const host = await phone(first.port);
+    host.send({ t: 'create', name: 'Mona' });
+    const { code, token } = await host.next((m) => m.t === 'joined');
+    for (let i = 0; i < 4; i++) host.send({ t: 'addBot' });
+    host.send({ t: 'start' });
+    const before = await host.state((m) => m.game);
+    while (!(await readFile(options.saveTo, 'utf8').catch(() => '')).includes('"round":1')) await new Promise((done) => { setTimeout(done, 10); });
+    await first.close();
+
+    first = await startServer(options);
+    const back = await phone(first.port);
+    back.send({ t: 'resume', code, token });
+    const after = await back.state((m) => m.game);
+    assert.deepEqual(after.game, before.game);
+    assert.equal(after.host, before.host);
+    await first.close();
+
+    await writeFile(options.saveTo, '[{"code":');
+    first = await startServer(options);
+    assert.equal(first.rooms.size, 0);
+  } finally {
+    await first.close();
+    await rm(folder, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+test('main.js also starts when a host loads it with require()', async () => {
+  const probe = createServer().listen(0, '127.0.0.1');
+  await new Promise((done) => { probe.once('listening', done); });
+  const { port } = probe.address();
+  await new Promise((done) => { probe.close(done); });
+  const app = spawn(process.execPath, ['-e', `require(${JSON.stringify(joinPath(import.meta.dirname, '..', 'main.js'))})`], { env: { ...process.env, PORT: port, HOST: '127.0.0.1' } });
+  let output = '';
+  try {
+    await new Promise((done, reject) => {
+      app.stdout.on('data', (text) => { output += text; if (output.includes(`:${port}`)) done(); });
+      app.stderr.on('data', (text) => { output += text; });
+      app.on('exit', () => reject(new Error(output)));
+    });
+    assert.equal((await fetch(`http://127.0.0.1:${port}/`)).status, 200);
+  } finally {
+    app.removeAllListeners('exit');
+    app.kill();
+  }
+});
+
+test('one visitor cannot fill the server or guess codes for long, and others are not affected', async () => {
+  const own = await startServer({ port: 0, host: '127.0.0.1' });
+  try {
+    for (let i = 0; i < 20; i++) {
+      const p = await phone(own.port, '203.0.113.1');
+      p.send({ t: 'create', name: 'Mona' });
+      await p.next((m) => m.t === 'joined');
+    }
+    const greedy = await phone(own.port, '203.0.113.1');
+    greedy.send({ t: 'create', name: 'Mona' });
+    assert.match((await greedy.error()).message, /Too many tries/);
+    assert.equal(own.rooms.size, 20);
+
+    const guesser = await phone(own.port, '2001:db8:1:2:aaaa::1');
+    for (let i = 0; i < 60; i++) {
+      guesser.send({ t: 'join', code: '0000', name: 'Sam' });
+      assert.match((await guesser.error()).message, /No room/);
+    }
+    const sameHome = await phone(own.port, '2001:db8:1:2:bbbb::9');
+    sameHome.send({ t: 'join', code: '0000', name: 'Sam' });
+    assert.match((await sameHome.error()).message, /Too many tries/);
+
+    const other = await phone(own.port, '203.0.113.2');
+    other.send({ t: 'create', name: 'Mona' });
+    await other.next((m) => m.t === 'joined');
+
+    const many = await Promise.all(Array.from({ length: 100 }, () => phone(own.port, '203.0.113.3')));
+    const extra = await phone(own.port, '203.0.113.3');
+    assert.equal((await new Promise((done) => { extra.socket.once('close', done); })), 1013);
+    many[0].socket.close();
+    await new Promise((done) => { many[0].socket.once('close', done); });
+    await new Promise((done) => { setTimeout(done, 50); });
+    const next = await phone(own.port, '203.0.113.3');
+    next.send({ t: 'create', name: 'Mona' });
+    await next.next((m) => m.t === 'joined');
+  } finally {
+    await own.close();
   }
 });

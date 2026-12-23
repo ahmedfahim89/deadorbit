@@ -1,4 +1,5 @@
-// Static files plus the game rooms, in one process. Rooms live in memory: a restart ends every game.
+// Static files plus the game rooms, in one process. Rooms live in memory; with `saveTo` they are also
+// kept in a file, so games survive a restart (some hosts stop a quiet app and start it again).
 //
 // WebSocket messages from a phone (JSON):
 //   { t: 'create', name } / { t: 'join', code, name }   -> { t: 'joined', code, id, token }
@@ -11,16 +12,19 @@
 // (game is null in the lobby; round counts the games in this room), or { t: 'error', message, gone? }; gone = that seat no longer exists, forget the token.
 // The token is the only key to a seat and goes to its owner alone; ids are public.
 import { createServer } from 'node:http';
-import { readFile, readdir } from 'node:fs/promises';
-import { randomBytes, randomInt } from 'node:crypto';
-import { networkInterfaces } from 'node:os';
-import { extname, join } from 'node:path';
+import { readdirSync, readFileSync } from 'node:fs';
+import { mkdir, readFile, readdir, rename, writeFile } from 'node:fs/promises';
+import { createHash, randomBytes, randomInt } from 'node:crypto';
+import { dirname, extname, join } from 'node:path';
 import { WebSocketServer } from 'ws';
 import { createGame, act, RuleError, MIN_PLAYERS, MAX_PLAYERS } from './engine.js';
 import { viewFor } from './view.js';
 import { botAction } from './bots.js';
 
 const PUBLIC = join(import.meta.dirname, 'public');
+// Some hosts make browsers keep these files for days, so the page asks for them under /v/<version>/, which
+// changes with their content. Links between the files are relative and follow along.
+const VERSION = readdirSync(PUBLIC).sort().reduce((hash, name) => hash.update(name).update(readFileSync(join(PUBLIC, name))), createHash('sha256')).digest('hex').slice(0, 10);
 const TYPES = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
   '.svg': 'image/svg+xml', '.png': 'image/png', '.woff2': 'font/woff2', '.txt': 'text/plain; charset=utf-8',
@@ -37,6 +41,11 @@ const MAX_NAME = 16;
 const IDLE_MS = 30 * 60_000;     // an empty room is kept this long
 const HEARTBEAT_MS = 30_000;
 const MESSAGES_PER_BEAT = 300;   // per phone; far above what a person can tap
+// Per visitor address. Generous, because a whole party, or many customers of one phone company, can share one.
+const MAX_SOCKETS = 100;
+const WINDOW_MS = 10 * 60_000;
+const MAX_CREATED = 20;          // new rooms in one window
+const MAX_WRONG_CODES = 60;      // in one window, against guessing
 const REPLACED = 4000;           // close code: this seat was opened somewhere else, do not reconnect
 
 /** A message to show the player; anything else thrown is a bug. */
@@ -47,19 +56,39 @@ class UserError extends Error {
   }
 }
 
-export function startServer({ port = 3000, host, botDelay = 1200 } = {}) {
+/** Who is asking. Behind a host's own proxy that is in X-Real-IP, which the proxy sets; null = this computer. */
+function visitorOf(req) {
+  const direct = req.socket.remoteAddress ?? '127.0.0.1';
+  const local = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(direct);
+  const address = local ? req.headers['x-real-ip'] : direct;
+  if (!address) return null;
+  return address.includes('.') ? address : address.split(':').slice(0, 4).join(':'); // one home has a whole IPv6 block
+}
+
+export function startServer({ port = 3000, host, botDelay = 1200, saveTo } = {}) {
   const rooms = new Map();
+  const sockets = new Map();  // visitor -> open connections
+  const used = new Map();     // what a visitor did in this window -> how often
+
+  function limit(socket, what, max) {
+    if (!socket.visitor) return;
+    const key = `${what} ${socket.visitor}`;
+    const count = (used.get(key) ?? 0) + 1;
+    used.set(key, count);
+    if (count > max) throw new UserError('Too many tries. Wait a few minutes');
+  }
 
   // ---- Static files: only the names found in public/, so no path can leave it ----
   const http = createServer(async (req, res) => {
     try {
-      const name = req.url.split('?')[0].slice(1) || 'index.html';
+      const name = req.url.split('?')[0].replace(/^\/v\/[0-9a-f]+\//, '/').slice(1) || 'index.html';
       const found = (req.method === 'GET' || req.method === 'HEAD') && (await readdir(PUBLIC)).includes(name);
       if (!found) {
         res.writeHead(404, HEADERS).end('Not found');
         return;
       }
-      const body = await readFile(join(PUBLIC, name));
+      let body = await readFile(join(PUBLIC, name));
+      if (name === 'index.html') body = String(body).replace(/(href|src)="([\w-]+\.\w+)"/g, `$1="/v/${VERSION}/$2"`);
       res.writeHead(200, { ...HEADERS, 'Content-Type': TYPES[extname(name)] ?? 'application/octet-stream' });
       res.end(req.method === 'HEAD' ? undefined : body);
     } catch (error) {
@@ -76,6 +105,7 @@ export function startServer({ port = 3000, host, botDelay = 1200 } = {}) {
 
   function broadcast(room) {
     room.lastUsed = Date.now();
+    save();
     const players = room.players.map((p) => ({ id: p.id, name: p.name, bot: p.bot, online: p.bot || !!p.socket }));
     for (const p of room.players) {
       if (!p.socket) continue;
@@ -110,6 +140,42 @@ export function startServer({ port = 3000, host, botDelay = 1200 } = {}) {
   function dropRoom(room) {
     clearTimeout(room.botTimer);
     rooms.delete(room.code);
+    save();
+  }
+
+  // ---- Saved rooms ----
+  let saving = false;
+  let changed = false;
+  /** Writes one file at a time; changes made meanwhile go into the next one. */
+  async function save() {
+    changed = true;
+    if (!saveTo || saving) return;
+    saving = true;
+    try {
+      await mkdir(dirname(saveTo), { recursive: true });
+      while (changed) {
+        changed = false;
+        const plain = [...rooms.values()].map((room) => ({ ...room, botTimer: null, players: room.players.map((p) => ({ ...p, socket: null })) }));
+        await writeFile(`${saveTo}.new`, JSON.stringify(plain), { mode: 0o600 }); // it holds roles and tokens
+        await rename(`${saveTo}.new`, saveTo); // never leaves half a file
+      }
+    } catch (error) {
+      console.error('Could not save the rooms:', error.message);
+    }
+    saving = false;
+  }
+
+  function restore() {
+    if (!saveTo) return;
+    try {
+      for (const room of JSON.parse(readFileSync(saveTo, 'utf8'))) {
+        if (Date.now() - room.lastUsed > IDLE_MS) continue;
+        rooms.set(room.code, room);
+        scheduleBot(room);
+      }
+    } catch (error) {
+      if (error.code !== 'ENOENT') console.error('Could not read the saved rooms:', error.message);
+    }
   }
 
   function newCode() {
@@ -131,8 +197,9 @@ export function startServer({ port = 3000, host, botDelay = 1200 } = {}) {
     return player;
   }
 
-  function findRoom(code) {
+  function findRoom(socket, code) {
     const room = typeof code === 'string' && rooms.get(code.trim().toUpperCase());
+    if (!room) limit(socket, 'code', MAX_WRONG_CODES);
     if (!room) throw new UserError('No room has that code', { gone: true });
     return room;
   }
@@ -155,16 +222,17 @@ export function startServer({ port = 3000, host, botDelay = 1200 } = {}) {
       if (rooms.size >= MAX_ROOMS) throw new UserError('Too many games are running. Try again later');
       const room = { code: newCode(), host: null, players: [], nextId: 1, round: 0, game: null, botTimer: null, lastUsed: Date.now() };
       const player = addPlayer(room, name, false); // throws before the room is kept
+      limit(socket, 'create', MAX_CREATED);
       room.host = player.id;
       rooms.set(room.code, room);
       welcome(socket, room, player);
     },
     join(socket, { code, name }) {
-      const room = findRoom(code);
+      const room = findRoom(socket, code);
       welcome(socket, room, addPlayer(room, name, false));
     },
     resume(socket, { code, token }) {
-      const room = findRoom(code);
+      const room = findRoom(socket, code);
       const player = typeof token === 'string' && room.players.find((p) => p.token === token);
       if (!player) throw new UserError('You are no longer in that room', { gone: true });
       seat(socket, room, player);
@@ -233,10 +301,27 @@ export function startServer({ port = 3000, host, botDelay = 1200 } = {}) {
     broadcast(room);
   }
 
+  restore();
+
   // ---- Sockets ----
   const wss = new WebSocketServer({ server: http, maxPayload: 4096 });
   wss.on('error', () => {}); // the HTTP server reports the same error
-  wss.on('connection', (socket) => {
+  wss.on('connection', (socket, req) => {
+    socket.visitor = visitorOf(req);
+    if (socket.visitor) {
+      const { visitor } = socket;
+      sockets.set(visitor, (sockets.get(visitor) ?? 0) + 1);
+      socket.on('close', () => {
+        const left = sockets.get(visitor) - 1;
+        if (left) sockets.set(visitor, left);
+        else sockets.delete(visitor);
+      });
+      if (sockets.get(visitor) > MAX_SOCKETS) {
+        socket.on('error', () => {});
+        socket.close(1013, 'Too many connections');
+        return;
+      }
+    }
     socket.seat = null;
     socket.answered = true;
     socket.budget = MESSAGES_PER_BEAT;
@@ -283,27 +368,21 @@ export function startServer({ port = 3000, host, botDelay = 1200 } = {}) {
     }
   }, HEARTBEAT_MS);
 
+  const forget = setInterval(() => used.clear(), WINDOW_MS);
+
   return new Promise((resolve, reject) => {
     http.once('error', reject);
     http.listen(port, host, () => resolve({
-      port: http.address().port,
+      port: http.address()?.port, // none on hosts that use a socket file
       rooms,
       close() {
         clearInterval(heartbeat);
-        for (const room of rooms.values()) dropRoom(room);
+        clearInterval(forget);
+        for (const room of rooms.values()) clearTimeout(room.botTimer);
         for (const socket of wss.clients) socket.terminate();
         wss.close();
         return new Promise((done) => { http.close(done); });
       },
     }));
   });
-}
-
-if (import.meta.main) {
-  const { port } = await startServer({ port: Number(process.env.PORT) || 3000, host: process.env.HOST });
-  console.log(`Dead Orbit is on http://localhost:${port}`);
-  if (!process.env.HOST) {
-    const addresses = Object.values(networkInterfaces()).flat().filter((a) => a.family === 'IPv4' && !a.internal);
-    for (const { address } of addresses) console.log(`For phones on the same network: http://${address}:${port}`);
-  }
 }
