@@ -1,4 +1,5 @@
-// Static files plus the game rooms, in one process. Rooms live in memory: a restart ends every game.
+// Static files plus the game rooms, in one process. Rooms live in memory; with `saveTo` they are also
+// kept in a file, so games survive a restart (some hosts stop a quiet app and start it again).
 //
 // WebSocket messages from a phone (JSON):
 //   { t: 'create', name } / { t: 'join', code, name }   -> { t: 'joined', code, id, token }
@@ -11,10 +12,10 @@
 // (game is null in the lobby; round counts the games in this room), or { t: 'error', message, gone? }; gone = that seat no longer exists, forget the token.
 // The token is the only key to a seat and goes to its owner alone; ids are public.
 import { createServer } from 'node:http';
-import { readFile, readdir } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
+import { mkdir, readFile, readdir, rename, writeFile } from 'node:fs/promises';
 import { randomBytes, randomInt } from 'node:crypto';
-import { networkInterfaces } from 'node:os';
-import { extname, join } from 'node:path';
+import { dirname, extname, join } from 'node:path';
 import { WebSocketServer } from 'ws';
 import { createGame, act, RuleError, MIN_PLAYERS, MAX_PLAYERS } from './engine.js';
 import { viewFor } from './view.js';
@@ -47,7 +48,7 @@ class UserError extends Error {
   }
 }
 
-export function startServer({ port = 3000, host, botDelay = 1200 } = {}) {
+export function startServer({ port = 3000, host, botDelay = 1200, saveTo } = {}) {
   const rooms = new Map();
 
   // ---- Static files: only the names found in public/, so no path can leave it ----
@@ -76,6 +77,7 @@ export function startServer({ port = 3000, host, botDelay = 1200 } = {}) {
 
   function broadcast(room) {
     room.lastUsed = Date.now();
+    save();
     const players = room.players.map((p) => ({ id: p.id, name: p.name, bot: p.bot, online: p.bot || !!p.socket }));
     for (const p of room.players) {
       if (!p.socket) continue;
@@ -110,6 +112,42 @@ export function startServer({ port = 3000, host, botDelay = 1200 } = {}) {
   function dropRoom(room) {
     clearTimeout(room.botTimer);
     rooms.delete(room.code);
+    save();
+  }
+
+  // ---- Saved rooms ----
+  let saving = false;
+  let changed = false;
+  /** Writes one file at a time; changes made meanwhile go into the next one. */
+  async function save() {
+    changed = true;
+    if (!saveTo || saving) return;
+    saving = true;
+    try {
+      await mkdir(dirname(saveTo), { recursive: true });
+      while (changed) {
+        changed = false;
+        const plain = [...rooms.values()].map((room) => ({ ...room, botTimer: null, players: room.players.map((p) => ({ ...p, socket: null })) }));
+        await writeFile(`${saveTo}.new`, JSON.stringify(plain), { mode: 0o600 }); // it holds roles and tokens
+        await rename(`${saveTo}.new`, saveTo); // never leaves half a file
+      }
+    } catch (error) {
+      console.error('Could not save the rooms:', error.message);
+    }
+    saving = false;
+  }
+
+  function restore() {
+    if (!saveTo) return;
+    try {
+      for (const room of JSON.parse(readFileSync(saveTo, 'utf8'))) {
+        if (Date.now() - room.lastUsed > IDLE_MS) continue;
+        rooms.set(room.code, room);
+        scheduleBot(room);
+      }
+    } catch (error) {
+      if (error.code !== 'ENOENT') console.error('Could not read the saved rooms:', error.message);
+    }
   }
 
   function newCode() {
@@ -233,6 +271,8 @@ export function startServer({ port = 3000, host, botDelay = 1200 } = {}) {
     broadcast(room);
   }
 
+  restore();
+
   // ---- Sockets ----
   const wss = new WebSocketServer({ server: http, maxPayload: 4096 });
   wss.on('error', () => {}); // the HTTP server reports the same error
@@ -290,20 +330,11 @@ export function startServer({ port = 3000, host, botDelay = 1200 } = {}) {
       rooms,
       close() {
         clearInterval(heartbeat);
-        for (const room of rooms.values()) dropRoom(room);
+        for (const room of rooms.values()) clearTimeout(room.botTimer);
         for (const socket of wss.clients) socket.terminate();
         wss.close();
         return new Promise((done) => { http.close(done); });
       },
     }));
   });
-}
-
-if (import.meta.main) {
-  const { port } = await startServer({ port: Number(process.env.PORT) || 3000, host: process.env.HOST });
-  console.log(`Dead Orbit is on http://localhost:${port}`);
-  if (!process.env.HOST) {
-    const addresses = Object.values(networkInterfaces()).flat().filter((a) => a.family === 'IPv4' && !a.internal);
-    for (const { address } of addresses) console.log(`For phones on the same network: http://${address}:${port}`);
-  }
 }

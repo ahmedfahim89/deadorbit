@@ -20,6 +20,7 @@ The game is then on http://localhost:3000. For phones, use the network address t
 
 - `engine.js`: the rules, with no input or output
 - `view.js`: what each player may know; the only game data sent to a phone
+- `main.js`: starts the server
 - `server.js`: pages, rooms and connections (messages are listed at the top)
 - `bots.js`: random players that fill empty seats
 - `public/`: the phone screens; `app.js` draws them, `text.js` holds every sentence about the game

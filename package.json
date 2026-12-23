@@ -4,11 +4,12 @@
   "private": true,
   "description": "Hidden-role space party game, one phone per player",
   "type": "module",
+  "main": "main.js",
   "engines": {
     "node": ">=24"
   },
   "scripts": {
-    "start": "node server.js",
+    "start": "node main.js",
     "test": "node --test \"test/*.test.js\""
   },
   "dependencies": {
