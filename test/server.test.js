@@ -1,6 +1,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { request } from 'node:http';
+import { spawn } from 'node:child_process';
+import { createServer, request } from 'node:http';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join as joinPath } from 'node:path';
@@ -357,5 +358,25 @@ test('a running game survives a restart, with every seat and role; a damaged fil
   } finally {
     await first.close();
     await rm(folder, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+test('main.js also starts when a host loads it with require()', async () => {
+  const probe = createServer().listen(0, '127.0.0.1');
+  await new Promise((done) => { probe.once('listening', done); });
+  const { port } = probe.address();
+  await new Promise((done) => { probe.close(done); });
+  const app = spawn(process.execPath, ['-e', `require(${JSON.stringify(joinPath(import.meta.dirname, '..', 'main.js'))})`], { env: { ...process.env, PORT: port, HOST: '127.0.0.1' } });
+  let output = '';
+  try {
+    await new Promise((done, reject) => {
+      app.stdout.on('data', (text) => { output += text; if (output.includes(`:${port}`)) done(); });
+      app.stderr.on('data', (text) => { output += text; });
+      app.on('exit', () => reject(new Error(output)));
+    });
+    assert.equal((await fetch(`http://127.0.0.1:${port}/`)).status, 200);
+  } finally {
+    app.removeAllListeners('exit');
+    app.kill();
   }
 });

@@ -326,7 +326,7 @@ export function startServer({ port = 3000, host, botDelay = 1200, saveTo } = {})
   return new Promise((resolve, reject) => {
     http.once('error', reject);
     http.listen(port, host, () => resolve({
-      port: http.address().port,
+      port: http.address()?.port, // none on hosts that use a socket file
       rooms,
       close() {
         clearInterval(heartbeat);
