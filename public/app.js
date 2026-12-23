@@ -289,6 +289,8 @@ function screen() {
   return gameScreen();
 }
 
+const homeLink = () => h('a.link#home', { href: 'https://mokhrush.online/' }, 'Back to Mokh Rush');
+
 const bar = (right) => h('header.bar', {}, h('span', {}, 'Room ', h('strong.measure', {}, room.code)), right);
 
 function replacedScreen() {
@@ -328,7 +330,7 @@ function entryScreen() {
       errorLine(),
       submit('join', 'Join the room', true),
       submit('create', 'Start a new room', false),
-      rulesButton()),
+      h('div.foot', {}, rulesButton(), homeLink())),
   ];
 }
 
@@ -365,7 +367,7 @@ function lobbyScreen() {
               tool('down', p, `Move ${p.name} down`, () => move(i, i + 1), i === players.length - 1),
               tool('remove', p, `Remove ${p.name}`, () => ask({ t: 'remove', id: p.id }), p.id === you))
             : h('span.crew__state', {}, p.online ? '' : 'Offline'))))),
-      h('div.foot', {}, rulesButton())),
+      h('div.foot', {}, rulesButton(), homeLink())),
     h('div.dock', {},
       errorLine(),
       h('p', {}, short > 0 ? `${plural(short, 'more player')} needed to start.` : hosting ? 'Everyone here? Start when the seats are right.' : `Waiting for ${nameOf(host)} to start.`),
@@ -539,7 +541,8 @@ function endScreen() {
     h('div.screen__body', {},
       h('div.result', {}, h('h1', {}, heading), h('p', {}, reason)),
       hull(false),
-      h('ol.crew', { 'aria-label': 'Everyone’s role' }, game.players.map((p) => h('li', {}, h('span.crew__name', {}, p.name, p.id === room.you && ' (you)'), h('span.crew__state.crew__state--wait', {}, ROLE_NAMES[p.role]))))),
+      h('ol.crew', { 'aria-label': 'Everyone’s role' }, game.players.map((p) => h('li', {}, h('span.crew__name', {}, p.name, p.id === room.you && ' (you)'), h('span.crew__state.crew__state--wait', {}, ROLE_NAMES[p.role])))),
+      h('div.foot', {}, homeLink())),
     h('div.dock', {},
       errorLine(),
       room.host !== room.you && h('p', {}, `${nameOf(room.host)} can start another game.`),
