@@ -14,8 +14,8 @@ before(async () => { server = await startServer({ port: 0, host: '127.0.0.1', bo
 after(() => server.close());
 
 /** A phone: keeps every message, and can wait for one that matches. */
-async function phone(port = server.port) {
-  const socket = new WebSocket(`ws://127.0.0.1:${port}`);
+async function phone(port = server.port, visitor) {
+  const socket = new WebSocket(`ws://127.0.0.1:${port}`, { headers: visitor ? { 'X-Real-IP': visitor } : {} });
   const all = [];
   const waiters = new Set();
   let read = 0;
@@ -378,5 +378,45 @@ test('main.js also starts when a host loads it with require()', async () => {
   } finally {
     app.removeAllListeners('exit');
     app.kill();
+  }
+});
+
+test('one visitor cannot fill the server or guess codes for long, and others are not affected', async () => {
+  const own = await startServer({ port: 0, host: '127.0.0.1' });
+  try {
+    for (let i = 0; i < 20; i++) {
+      const p = await phone(own.port, '203.0.113.1');
+      p.send({ t: 'create', name: 'Mona' });
+      await p.next((m) => m.t === 'joined');
+    }
+    const greedy = await phone(own.port, '203.0.113.1');
+    greedy.send({ t: 'create', name: 'Mona' });
+    assert.match((await greedy.error()).message, /Too many tries/);
+    assert.equal(own.rooms.size, 20);
+
+    const guesser = await phone(own.port, '2001:db8:1:2:aaaa::1');
+    for (let i = 0; i < 60; i++) {
+      guesser.send({ t: 'join', code: '0000', name: 'Sam' });
+      assert.match((await guesser.error()).message, /No room/);
+    }
+    const sameHome = await phone(own.port, '2001:db8:1:2:bbbb::9');
+    sameHome.send({ t: 'join', code: '0000', name: 'Sam' });
+    assert.match((await sameHome.error()).message, /Too many tries/);
+
+    const other = await phone(own.port, '203.0.113.2');
+    other.send({ t: 'create', name: 'Mona' });
+    await other.next((m) => m.t === 'joined');
+
+    const many = await Promise.all(Array.from({ length: 100 }, () => phone(own.port, '203.0.113.3')));
+    const extra = await phone(own.port, '203.0.113.3');
+    assert.equal((await new Promise((done) => { extra.socket.once('close', done); })), 1013);
+    many[0].socket.close();
+    await new Promise((done) => { many[0].socket.once('close', done); });
+    await new Promise((done) => { setTimeout(done, 50); });
+    const next = await phone(own.port, '203.0.113.3');
+    next.send({ t: 'create', name: 'Mona' });
+    await next.next((m) => m.t === 'joined');
+  } finally {
+    await own.close();
   }
 });

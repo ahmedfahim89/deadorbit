@@ -38,6 +38,11 @@ const MAX_NAME = 16;
 const IDLE_MS = 30 * 60_000;     // an empty room is kept this long
 const HEARTBEAT_MS = 30_000;
 const MESSAGES_PER_BEAT = 300;   // per phone; far above what a person can tap
+// Per visitor address. Generous, because a whole party, or many customers of one phone company, can share one.
+const MAX_SOCKETS = 100;
+const WINDOW_MS = 10 * 60_000;
+const MAX_CREATED = 20;          // new rooms in one window
+const MAX_WRONG_CODES = 60;      // in one window, against guessing
 const REPLACED = 4000;           // close code: this seat was opened somewhere else, do not reconnect
 
 /** A message to show the player; anything else thrown is a bug. */
@@ -48,8 +53,27 @@ class UserError extends Error {
   }
 }
 
+/** Who is asking. Behind a host's own proxy that is in X-Real-IP, which the proxy sets; null = this computer. */
+function visitorOf(req) {
+  const direct = req.socket.remoteAddress ?? '127.0.0.1';
+  const local = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(direct);
+  const address = local ? req.headers['x-real-ip'] : direct;
+  if (!address) return null;
+  return address.includes('.') ? address : address.split(':').slice(0, 4).join(':'); // one home has a whole IPv6 block
+}
+
 export function startServer({ port = 3000, host, botDelay = 1200, saveTo } = {}) {
   const rooms = new Map();
+  const sockets = new Map();  // visitor -> open connections
+  const used = new Map();     // what a visitor did in this window -> how often
+
+  function limit(socket, what, max) {
+    if (!socket.visitor) return;
+    const key = `${what} ${socket.visitor}`;
+    const count = (used.get(key) ?? 0) + 1;
+    used.set(key, count);
+    if (count > max) throw new UserError('Too many tries. Wait a few minutes');
+  }
 
   // ---- Static files: only the names found in public/, so no path can leave it ----
   const http = createServer(async (req, res) => {
@@ -169,8 +193,9 @@ export function startServer({ port = 3000, host, botDelay = 1200, saveTo } = {})
     return player;
   }
 
-  function findRoom(code) {
+  function findRoom(socket, code) {
     const room = typeof code === 'string' && rooms.get(code.trim().toUpperCase());
+    if (!room) limit(socket, 'code', MAX_WRONG_CODES);
     if (!room) throw new UserError('No room has that code', { gone: true });
     return room;
   }
@@ -193,16 +218,17 @@ export function startServer({ port = 3000, host, botDelay = 1200, saveTo } = {})
       if (rooms.size >= MAX_ROOMS) throw new UserError('Too many games are running. Try again later');
       const room = { code: newCode(), host: null, players: [], nextId: 1, round: 0, game: null, botTimer: null, lastUsed: Date.now() };
       const player = addPlayer(room, name, false); // throws before the room is kept
+      limit(socket, 'create', MAX_CREATED);
       room.host = player.id;
       rooms.set(room.code, room);
       welcome(socket, room, player);
     },
     join(socket, { code, name }) {
-      const room = findRoom(code);
+      const room = findRoom(socket, code);
       welcome(socket, room, addPlayer(room, name, false));
     },
     resume(socket, { code, token }) {
-      const room = findRoom(code);
+      const room = findRoom(socket, code);
       const player = typeof token === 'string' && room.players.find((p) => p.token === token);
       if (!player) throw new UserError('You are no longer in that room', { gone: true });
       seat(socket, room, player);
@@ -276,7 +302,22 @@ export function startServer({ port = 3000, host, botDelay = 1200, saveTo } = {})
   // ---- Sockets ----
   const wss = new WebSocketServer({ server: http, maxPayload: 4096 });
   wss.on('error', () => {}); // the HTTP server reports the same error
-  wss.on('connection', (socket) => {
+  wss.on('connection', (socket, req) => {
+    socket.visitor = visitorOf(req);
+    if (socket.visitor) {
+      const { visitor } = socket;
+      sockets.set(visitor, (sockets.get(visitor) ?? 0) + 1);
+      socket.on('close', () => {
+        const left = sockets.get(visitor) - 1;
+        if (left) sockets.set(visitor, left);
+        else sockets.delete(visitor);
+      });
+      if (sockets.get(visitor) > MAX_SOCKETS) {
+        socket.on('error', () => {});
+        socket.close(1013, 'Too many connections');
+        return;
+      }
+    }
     socket.seat = null;
     socket.answered = true;
     socket.budget = MESSAGES_PER_BEAT;
@@ -323,6 +364,8 @@ export function startServer({ port = 3000, host, botDelay = 1200, saveTo } = {})
     }
   }, HEARTBEAT_MS);
 
+  const forget = setInterval(() => used.clear(), WINDOW_MS);
+
   return new Promise((resolve, reject) => {
     http.once('error', reject);
     http.listen(port, host, () => resolve({
@@ -330,6 +373,7 @@ export function startServer({ port = 3000, host, botDelay = 1200, saveTo } = {})
       rooms,
       close() {
         clearInterval(heartbeat);
+        clearInterval(forget);
         for (const room of rooms.values()) clearTimeout(room.botTimer);
         for (const socket of wss.clients) socket.terminate();
         wss.close();
